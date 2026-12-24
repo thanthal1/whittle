@@ -16,7 +16,7 @@ Each stage has a question that decides whether the next one is worth building.
 | | Stage | Question | State |
 |---|---|---|---|
 | 1 | Record, catalog, plan | Does the set of modules in use settle within weeks? | Built, collecting data |
-| 2 | Benchmarks | Can it detect a known change, such as zram on or off? | |
+| 2 | Benchmarks | Can it detect a known change, such as zram on or off? | Yes for large changes. Small ones need a quiet machine |
 | 3 | Memory and disk tuning, with undo | Does it clearly help a 4 GB machine over its distribution's defaults? | |
 | 4 | Block and restore modules | Is a wrongly blocked module restored without the user noticing? | |
 | 5 | Choose a `sched_ext` scheduler | Does any beat the default on this machine? | |
@@ -35,6 +35,41 @@ with vague errors that can't be traced back to the cause.
 
 History keeps when each module and device was first and last seen, not every sample.
 That bounds its size, and `backtest` can rebuild what was known on any earlier day.
+
+## How stage 2 decides
+
+- **In pairs.** A and B run close together, and which goes first swaps every round, so
+  slow drift cancels out. A first round is thrown away.
+- **As ratios.** Results are compared by the ratio within each pair, with a t interval.
+  The 5% chance of a false alarm is shared among the jobs being run.
+- **Boots count once.** Runs within one boot resemble each other, so `compare` uses one
+  number per boot and refuses to judge from a single one.
+- **Middle slice.** Each job times eight short slices and gives the median. That ignores
+  brief bursts from other programs, and also hides stalls that hit fewer than half the
+  slices.
+
+`tests/vm/zram.sh` is the test of the question above, in two small virtual machines.
+On 2026-12-24, with four rounds:
+
+| Compared | Change in time per memory access | Verdict |
+|---|---|---|
+| eMMC-speed swap against zram | -97.9% (-99.6% to -90.3%) | Better |
+| eMMC-speed swap against itself | -7.6% (-86% to +508%) | Unclear |
+
+Known limits:
+
+- Comparing a busy desktop with itself for six rounds gave ranges from about ±10%
+  (`save`) to several hundred percent. Stage 6 needs to see 3%, so the noise has to
+  come down first, or those runs need an idle machine.
+- Boot time is not measured yet.
+
+### Learned on the way: the thrashing guard
+
+The multi-generational LRU can kill a program when the memory used in the last
+`min_ttl_ms` no longer fits (`/sys/kernel/mm/lru_gen/min_ttl_ms`). It is 100 on the
+CachyOS kernel tested, and it killed the memory job with plenty of swap free. On a
+machine short of memory that means programs closing instead of the desktop freezing.
+Stage 3 should treat it as a choice for the user, not a number to optimise.
 
 ## Stage 4: blocking
 

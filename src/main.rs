@@ -1,6 +1,14 @@
 //! whittle learns how a machine uses its kernel, then fits the kernel to it.
 //! This is the first stage: it records and advises, and changes nothing.
 
+/// Print a line, and stop quietly if the reader has gone, as with `| head`.
+macro_rules! say {
+    ($($t:tt)*) => {
+        if std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{}\n", format_args!($($t)*))).is_err() { std::process::exit(0) }
+    };
+}
+
+mod bench;
 mod catalog;
 mod config;
 mod history;
@@ -15,15 +23,7 @@ use history::{History, DAY};
 use plan::{Keep, Plan, Restore};
 use sample::Sample;
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::PathBuf;
-
-/// Print a line, and stop quietly if the reader has gone, as with `| head`.
-macro_rules! say {
-    ($($t:tt)*) => {
-        if writeln!(std::io::stdout(), $($t)*).is_err() { std::process::exit(0) }
-    };
-}
 
 #[derive(Parser)]
 #[command(version, about = "Learns how this machine uses its kernel, then fits the kernel to it.\n\nThis version records and advises. It never changes the system.")]
@@ -67,6 +67,11 @@ enum Command {
         #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
         after: u32,
     },
+    /// Measure whether a change helps, or is just noise
+    Bench {
+        #[command(subcommand)]
+        command: bench::Bench,
+    },
 }
 
 fn main() {
@@ -81,6 +86,9 @@ fn run(cli: Cli) -> Result<()> {
         Some(dir) => dir.clone(),
         None => user_dir("XDG_STATE_HOME", ".local/state")?.join("whittle"),
     };
+    if let Command::Bench { command } = cli.command {
+        return bench::run(command, &state);
+    }
     if let Command::Record = cli.command {
         let sample = Sample::take(&cli.root)?;
         let history = History::record(&state, &sample)?;
@@ -123,7 +131,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Why { module } => why(&cat, &history, &config, &module)?,
         Command::Backtest { after } => backtest(&cat, &history, &config, after as usize)?,
-        Command::Record | Command::Status => unreachable!("handled above"),
+        Command::Record | Command::Status | Command::Bench { .. } => unreachable!("handled above"),
     }
     Ok(())
 }

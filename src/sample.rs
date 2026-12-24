@@ -53,7 +53,7 @@ impl Sample {
         find_modaliases(&root.join("sys/devices"), &mut hardware);
 
         Ok(Sample {
-            time: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            time: now()?,
             boot_id: read("proc/sys/kernel/random/boot_id")?.trim().into(),
             release: release(root)?,
             uptime: read("proc/uptime")?
@@ -68,6 +68,11 @@ impl Sample {
             swap_used_kb: mem("SwapTotal").saturating_sub(mem("SwapFree")),
         })
     }
+}
+
+/// Seconds since 1970.
+pub fn now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
 /// The running kernel's release, as `uname -r` prints it.

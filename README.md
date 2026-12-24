@@ -2,8 +2,8 @@
 
 whittle learns how a Linux machine uses its kernel, then fits the kernel to it.
 
-**This is the first stage. It records and advises, and never changes the system.**
-Blocking unused modules, memory tuning and benchmarks are planned in
+**This is an early version. It records, advises and measures, and makes no changes of
+its own.** Memory tuning and blocking unused modules are planned in
 [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Try it
@@ -36,6 +36,46 @@ systemctl --user enable --now whittle-record.timer
 ```
 
 A module that is loaded and unloaded again between two samples is missed.
+
+## Measure a change
+
+`whittle bench` runs small jobs under two setups in turns, and says whether the
+difference is real or just noise.
+
+| Job | Stands in for |
+|---|---|
+| `memory` | Switching between programs when memory is full |
+| `open` | Opening files that are not in memory yet |
+| `save` | Saving a small file during a large copy |
+| `respond` | Responding to input while every core is busy |
+| `start` | Starting small programs |
+
+First see how small a change this machine can show, by comparing it with itself:
+
+```bash
+whittle bench check
+```
+
+Then compare two settings. A should be what you have now: it is put back at the end,
+even after an error or Ctrl-C. These commands run as you, so for system settings run
+the whole thing as root:
+
+```bash
+sudo ~/.local/bin/whittle --state /var/tmp/whittle bench ab memory --a 'sysctl vm.swappiness=100' --b 'sysctl vm.swappiness=150'
+```
+
+For setups that need a restart, such as another kernel, save runs from at least two
+boots of each (three or more is better) and compare them:
+
+```bash
+whittle bench run --as stock
+whittle bench compare stock tuned
+```
+
+- Close what you can first. On a busy desktop only very large changes stand out.
+- The `memory` job runs in a 256 MiB box, so the rest of the machine doesn't notice.
+  `--fill-ram` uses all free memory instead.
+- `open` keeps a 256 MiB file in the state directory. `save` writes 64 MiB each time.
 
 ## Settings
 

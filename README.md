@@ -14,6 +14,9 @@ whittle record
 whittle plan
 ```
 
+If your shell can't find `whittle`, `~/.local/bin` is not on your `PATH`: run it as
+`~/.local/bin/whittle`.
+
 It needs no root. What it learns stays in `~/.local/state/whittle`, and nothing is
 sent anywhere.
 
@@ -47,10 +50,11 @@ difference is real or just noise.
 | `memory` | Switching between programs when memory is full |
 | `open` | Opening files that are not in memory yet |
 | `save` | Saving a small file during a large copy |
-| `respond` | Responding to input while every core is busy |
+| `respond` | Drawing smoothly while every core is busy |
 | `start` | Starting small programs |
 
-First see how small a change this machine can show, by comparing it with itself:
+First see how small a change this machine can show, by comparing it with itself. All
+jobs with ten rounds take five to six minutes:
 
 ```bash
 whittle bench check

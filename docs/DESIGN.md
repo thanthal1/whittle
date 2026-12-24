@@ -51,10 +51,29 @@ That bounds its size, and `backtest` can rebuild what was known on any earlier d
 `tests/vm/zram.sh` is the test of the question above, in two small virtual machines.
 On 2026-12-24, with four rounds:
 
-| Compared | Change in time per memory access | Verdict |
+| Compared | Change | Verdict |
 |---|---|---|
-| eMMC-speed swap against zram | -97.9% (-99.6% to -90.3%) | Better |
-| eMMC-speed swap against itself | -7.6% (-86% to +508%) | Unclear |
+| `memory`: eMMC-speed swap against zram | -99.4% (-99.6% to -99.2%) | Better |
+| `memory`: eMMC-speed swap against itself | -72% (-98.5% to +400%) | Unclear |
+| `save`: other programs saving and using the CPU | +34% (+23% to +47%) | Worse |
+| `respond`: the same | +74% (+57% to +94%) | Worse |
+
+Swapping to a slow disk is itself erratic, so changes among disk settings will need more
+rounds than changes to zram.
+
+### What made the jobs noisy
+
+Found by measuring on a laptop with fast and slow cores (i7-1260P), where the first
+versions could only show very large changes:
+
+- **Which core a job lands on.** `memory` now stays on one fast core.
+- **Huge pages.** They are split as memory fills, by a different amount each time, so
+  `memory` uses small pages. Huge page settings will need a job of their own.
+- **Too few samples.** A fast SSD left time for eight saves. Spreading the same 64 MiB
+  over two seconds gives about 280.
+- **Freak delays.** `respond` averaged its worst 5%, so one delay decided the result. It
+  also timed only waking up, which 32 extra busy programs did not slow at all. It now
+  times waking up and then doing a few milliseconds of work.
 
 ### The quiet state
 
@@ -82,9 +101,17 @@ Kernels still have to be compared across restarts, with `bench run` inside `quie
 
 Known limits:
 
-- Comparing a busy desktop with itself for six rounds gave ranges from about ±10%
-  (`save`) to several hundred percent. Stage 6 needs to see 3%, so the noise has to
-  come down first. Whether `quiet` is enough has yet to be measured on real hardware.
+- The ranges when comparing that laptop with itself:
+
+  | Job | First version, `quiet`, 10 rounds | Now, desktop in use, 5 rounds |
+  |---|---|---|
+  | `memory` | -28% to +35% | -24% to +31% |
+  | `open` | ±1.2% | -17% to +15% |
+  | `save` | -13% to +13% | -2.9% to +2.6% |
+  | `respond` | -18% to +48% | -2.5% to +2.3% |
+  | `start` | -1.6% to +3.2% | -11% to +13% |
+
+  The current version has not been measured in `quiet` yet.
 - Boot time is not measured yet.
 
 ### Learned on the way: the thrashing guard

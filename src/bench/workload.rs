@@ -21,7 +21,7 @@ pub enum Workload {
     Open,
     /// Saving a small file during a large copy
     Save,
-    /// Responding to input while every core is busy
+    /// Drawing smoothly while every core is busy
     Respond,
     /// Starting small programs
     Start,
@@ -29,14 +29,41 @@ pub enum Workload {
 
 const MIB: usize = 1 << 20;
 const PAGE: usize = 4096;
-/// Each job times this many short slices and gives the middle one, so a burst of
+/// Most jobs time this many short slices and give the middle one, so a burst of
 /// activity elsewhere spoils a slice and not the result.
 const SLICES: usize = 8;
 const SLICE: Duration = Duration::from_millis(250);
 
-fn middle_slice(mut slice: impl FnMut() -> Result<f64>) -> Result<f64> {
-    let all = (0..SLICES).map(|_| slice()).collect::<Result<Vec<_>>>()?;
+fn middle_slice(slices: usize, mut slice: impl FnMut() -> Result<f64>) -> Result<f64> {
+    let all = (0..slices).map(|_| slice()).collect::<Result<Vec<_>>>()?;
     Ok(super::stats::median(&all))
+}
+
+/// Stay on one of the fastest cores. Many processors mix fast and slow ones, and which
+/// kind a job happened to land on would drown out what is being compared.
+fn stay_on_fast_core() {
+    let speed = |cpu: usize| {
+        fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    // SAFETY: a zeroed set is an empty one, and the calls only fill or read the sets
+    // they are given. If pinning is refused, the job still runs, only less steadily.
+    unsafe {
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        let mut allowed: libc::cpu_set_t = std::mem::zeroed();
+        libc::sched_getaffinity(0, size, &mut allowed);
+        let fastest = (0..libc::CPU_SETSIZE as usize)
+            .filter(|cpu| libc::CPU_ISSET(*cpu, &allowed))
+            // The last of equals: the first core tends to handle interrupts.
+            .max_by_key(|cpu| speed(*cpu));
+        if let Some(cpu) = fastest {
+            let mut one: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(cpu, &mut one);
+            libc::sched_setaffinity(0, size, &one);
+        }
+    }
 }
 
 impl Workload {
@@ -59,7 +86,7 @@ impl Workload {
             Workload::Memory => full_memory(memory),
             Workload::Open => cold_reads(dir),
             Workload::Save => save_during_copy(dir),
-            Workload::Respond => wake_when_busy(),
+            Workload::Respond => work_when_busy(),
             Workload::Start => start_programs(),
         }
     }
@@ -88,9 +115,20 @@ impl Random {
 /// time each visit to a page. Half of every page is noise and half zeros, which
 /// compresses about as well as ordinary programs' memory. Asking for much more would
 /// fail with zram, which keeps what it compresses in the same memory.
+///
+/// Uses small pages only. Large ones get split up as memory fills, by a different
+/// amount each time. So this says nothing about huge page settings.
 fn full_memory(limit: usize) -> Result<f64> {
     let mut random = Random(0x9e37_79b9);
+    stay_on_fast_core();
     let mut memory = vec![0u8; limit / 4 * 5];
+    let edge = memory.as_ptr().align_offset(PAGE);
+    // SAFETY: from the first page boundary to the end is all ours, and this only
+    // changes which page size the kernel picks.
+    unsafe {
+        let start = memory.as_mut_ptr().add(edge).cast();
+        libc::madvise(start, memory.len() - edge, libc::MADV_NOHUGEPAGE);
+    }
     for page in memory.chunks_mut(PAGE) {
         let half = page.len() / 2;
         random.fill(&mut page[..half]);
@@ -111,8 +149,8 @@ fn full_memory(limit: usize) -> Result<f64> {
         start.elapsed().as_secs_f64() / visits as f64
     };
     // Let the kernel learn which pages are popular before timing.
-    visit(4 * SLICE);
-    let each = middle_slice(|| Ok(visit(SLICE)))?;
+    visit(6 * SLICE);
+    let each = middle_slice(2 * SLICES, || Ok(visit(SLICE)))?;
     let swapped = fs::read_to_string("/proc/self/status")?
         .lines()
         .find_map(|l| l.strip_prefix("VmSwap:")?.split_whitespace().next()?.parse::<u64>().ok())
@@ -148,7 +186,7 @@ fn cold_reads(dir: &Path) -> Result<f64> {
     let mut buf = vec![0u8; PIECE];
     // Every slice reads pieces no other has, or they would come from memory.
     let mut slices = order.chunks(order.len() / SLICES);
-    middle_slice(|| {
+    middle_slice(SLICES, || {
         let (start, mut reads) = (Instant::now(), 0u32);
         for piece in slices.next().expect("one chunk for each slice") {
             file.seek(SeekFrom::Start((piece * PIECE) as u64))?;
@@ -163,7 +201,8 @@ fn cold_reads(dir: &Path) -> Result<f64> {
 }
 
 /// Save a small file over and over while 64 MiB is written beside it. The amount is
-/// kept small to spare the disk.
+/// kept small to spare the disk, and spread over two seconds: a fast disk would take it
+/// all at once, leaving time for only a handful of saves.
 fn save_during_copy(dir: &Path) -> Result<f64> {
     let (big, small) = (dir.join("bench-copy"), dir.join("bench-save"));
     let done = AtomicBool::new(false);
@@ -173,8 +212,11 @@ fn save_during_copy(dir: &Path) -> Result<f64> {
                 let mut file = File::create(&big)?;
                 let mut buf = vec![0u8; MIB];
                 Random(3).fill(&mut buf);
-                for _ in 0..64 {
+                let start = Instant::now();
+                for n in 1..=64 {
                     file.write_all(&buf)?;
+                    let due = n * Duration::from_secs(2) / 64;
+                    std::thread::sleep(due.saturating_sub(start.elapsed()));
                 }
                 file.sync_all()
             })();
@@ -199,10 +241,15 @@ fn save_during_copy(dir: &Path) -> Result<f64> {
     result
 }
 
-/// Keep every core busy, sleep a millisecond at a time, and see how late we wake.
-/// Gives the average of the worst 5%, because hitches are what people notice.
-fn wake_when_busy() -> Result<f64> {
-    const NAP: Duration = Duration::from_millis(1);
+/// Keep every core busy, and act like a program drawing on the screen: wait a moment,
+/// then do a few milliseconds of work. Times how long that takes from waking up. Waking
+/// alone would say little, since the kernel does that promptly on the busiest machine.
+///
+/// Gives the time that 95% stay under: worse than typical, without hanging on the few
+/// freak delays that differ every time.
+fn work_when_busy() -> Result<f64> {
+    const WAIT: Duration = Duration::from_millis(5);
+    const WORK: u32 = 2_000_000;
     let done = AtomicBool::new(false);
     let cores = std::thread::available_parallelism()?.get();
     std::thread::scope(|s| {
@@ -214,16 +261,20 @@ fn wake_when_busy() -> Result<f64> {
                 }
             });
         }
-        let result = middle_slice(|| {
-            let (start, mut late) = (Instant::now(), Vec::new());
-            while start.elapsed() < SLICE {
-                let nap = Instant::now();
-                std::thread::sleep(NAP);
-                late.push(nap.elapsed().saturating_sub(NAP).as_secs_f64());
+        let result = middle_slice(SLICES, || {
+            let (start, mut took) = (Instant::now(), Vec::new());
+            // Slow machines need longer to give enough to choose from.
+            while start.elapsed() < Duration::from_millis(400) || took.len() < 10 {
+                let begun = Instant::now();
+                std::thread::sleep(WAIT);
+                let mut random = Random(5);
+                for _ in 0..WORK {
+                    std::hint::black_box(random.next());
+                }
+                took.push(begun.elapsed().saturating_sub(WAIT).as_secs_f64());
             }
-            late.sort_by(f64::total_cmp);
-            let worst = &late[late.len() - (late.len() / 20).max(1)..];
-            Ok(worst.iter().sum::<f64>() / worst.len() as f64)
+            took.sort_by(f64::total_cmp);
+            Ok(took[(took.len() - 1) * 95 / 100])
         });
         done.store(true, Ordering::Relaxed);
         result
@@ -231,7 +282,7 @@ fn wake_when_busy() -> Result<f64> {
 }
 
 fn start_programs() -> Result<f64> {
-    middle_slice(|| {
+    middle_slice(SLICES, || {
         let (start, mut runs) = (Instant::now(), 0u32);
         while start.elapsed() < SLICE {
             let status = Command::new("true").status().context("starting `true`")?;

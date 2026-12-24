@@ -1,0 +1,55 @@
+# Modules whittle never proposes to block, whether or not it has seen them used.
+# Losing one of these could stop the machine booting, or leave it with no way to
+# type, see or get online. Everything they depend on is kept too.
+#
+# `paths` are prefixes below /usr/lib/modules/<release>/. `names` may use * and ?.
+
+[[group]]
+why = "storage"
+paths = [
+  "kernel/drivers/ata/", "kernel/drivers/nvme/", "kernel/drivers/md/",
+  "kernel/drivers/mmc/", "kernel/drivers/ufs/", "kernel/drivers/usb/storage/",
+  "kernel/drivers/block/",
+]
+names = ["sd_mod", "sr_mod", "sg", "scsi_mod", "vmd", "megaraid_sas", "mpt3sas", "hv_storvsc", "vmw_pvscsi"]
+
+[[group]]
+why = "common filesystem"
+paths = [
+  "kernel/fs/ext4/", "kernel/fs/btrfs/", "kernel/fs/xfs/", "kernel/fs/f2fs/",
+  "kernel/fs/fat/", "kernel/fs/exfat/", "kernel/fs/ntfs3/", "kernel/fs/fuse/",
+  "kernel/fs/overlayfs/", "kernel/fs/squashfs/", "kernel/fs/erofs/",
+  "kernel/fs/isofs/", "kernel/fs/udf/", "kernel/fs/nls/", "kernel/fs/jbd2/",
+]
+
+[[group]]
+why = "bus or virtual machine support"
+paths = ["kernel/drivers/usb/host/", "kernel/drivers/virtio/", "kernel/drivers/hv/", "kernel/drivers/thunderbolt/"]
+names = ["virtio_*", "i2c_hid*", "i2c_designware*", "intel_lpss*", "xen_*"]
+
+[[group]]
+why = "keyboard or mouse"
+paths = ["kernel/drivers/input/keyboard/", "kernel/drivers/input/serio/", "kernel/drivers/input/mouse/"]
+names = ["hid", "hid_generic", "usbhid", "evdev", "uinput", "hid_multitouch"]
+
+[[group]]
+why = "graphics"
+names = ["i915", "xe", "amdgpu", "radeon", "nouveau", "nvidia*", "simpledrm", "bochs", "qxl", "vmwgfx"]
+
+[[group]]
+why = "basic networking"
+names = [
+  # USB adapters and phone tethering: the way back online when the rest fails.
+  "usbnet", "r8152", "cdc_ether", "cdc_ncm", "cdc_mbim", "rndis_host", "ipheth", "ax88179_178a", "asix",
+  "e1000", "e1000e", "igb", "igc", "r8169",
+  "tun", "wireguard", "bridge", "veth", "bonding", "8021q", "af_packet",
+]
+
+[[group]]
+why = "firewall"
+paths = ["kernel/net/netfilter/", "kernel/net/ipv4/netfilter/", "kernel/net/ipv6/netfilter/"]
+
+# Asked for by algorithm name from all over the kernel, disk encryption included.
+[[group]]
+why = "cryptography"
+paths = ["kernel/crypto/", "kernel/arch/x86/crypto/", "kernel/arch/arm64/crypto/", "kernel/lib/"]

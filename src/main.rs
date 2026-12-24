@@ -1,0 +1,355 @@
+//! whittle learns how a machine uses its kernel, then fits the kernel to it.
+//! This is the first stage: it records and advises, and changes nothing.
+
+mod catalog;
+mod config;
+mod history;
+mod plan;
+mod sample;
+
+use anyhow::{bail, Context, Result};
+use catalog::{normalize, Catalog};
+use clap::{Parser, Subcommand};
+use config::Config;
+use history::{History, DAY};
+use plan::{Keep, Plan, Restore};
+use sample::Sample;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::PathBuf;
+
+/// Print a line, and stop quietly if the reader has gone, as with `| head`.
+macro_rules! say {
+    ($($t:tt)*) => {
+        if writeln!(std::io::stdout(), $($t)*).is_err() { std::process::exit(0) }
+    };
+}
+
+#[derive(Parser)]
+#[command(version, about = "Learns how this machine uses its kernel, then fits the kernel to it.\n\nThis version records and advises. It never changes the system.")]
+struct Cli {
+    /// Where to keep what was learned [default: ~/.local/state/whittle]
+    #[arg(long, global = true, value_name = "DIR")]
+    state: Option<PathBuf>,
+    /// Config file [default: ~/.config/whittle/config.toml]
+    #[arg(long, global = true, value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// Plan for this installed kernel instead of the running one
+    #[arg(long, global = true, value_name = "RELEASE")]
+    kernel: Option<String>,
+    /// Read /proc, /sys and modules from below this directory
+    #[arg(long, global = true, hide = true, default_value = "/")]
+    root: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Note what is in use right now
+    Record,
+    /// Show what has been learned and how the machine is coping
+    Status,
+    /// Show which modules could be blocked
+    Plan {
+        /// Name every module that could be blocked
+        #[arg(long)]
+        list: bool,
+        /// Print the whole plan as JSON, with a reason for each module
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain what would happen to one module
+    Why { module: String },
+    /// Check what blocking would have broken, had it started earlier
+    Backtest {
+        /// Pretend blocking started after this many recorded days
+        #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
+        after: u32,
+    },
+}
+
+fn main() {
+    if let Err(e) = run(Cli::parse()) {
+        eprintln!("whittle: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let state = match &cli.state {
+        Some(dir) => dir.clone(),
+        None => user_dir("XDG_STATE_HOME", ".local/state")?.join("whittle"),
+    };
+    if let Command::Record = cli.command {
+        let sample = Sample::take(&cli.root)?;
+        let history = History::record(&state, &sample)?;
+        say!(
+            "Recorded {} loaded modules and {} hardware IDs. {} modules seen so far.",
+            sample.modules.len(),
+            sample.hardware.len(),
+            history.modules.len()
+        );
+        return Ok(());
+    }
+
+    let config = match &cli.config {
+        Some(path) => Config::load(path, true)?,
+        None => {
+            Config::load(&user_dir("XDG_CONFIG_HOME", ".config")?.join("whittle/config.toml"), false)?
+        }
+    };
+    let history = History::load(&state)?;
+    if history.days.is_empty() {
+        bail!("nothing recorded yet. Run `whittle record` first");
+    }
+    if let Command::Status = cli.command {
+        return status(&cli.root, &history, &config);
+    }
+
+    let release = match &cli.kernel {
+        Some(release) => release.clone(),
+        None => sample::release(&cli.root)?,
+    };
+    let cat = Catalog::load(&cli.root, &release)?;
+    match cli.command {
+        Command::Plan { list, json } => {
+            let plan = plan::make(&cat, &history, &config);
+            if json {
+                say!("{}", serde_json::to_string_pretty(&plan)?);
+            } else {
+                show_plan(&cat, &plan, &history, &config, list);
+            }
+        }
+        Command::Why { module } => why(&cat, &history, &config, &module)?,
+        Command::Backtest { after } => backtest(&cat, &history, &config, after as usize)?,
+        Command::Record | Command::Status => unreachable!("handled above"),
+    }
+    Ok(())
+}
+
+fn status(root: &std::path::Path, history: &History, config: &Config) -> Result<()> {
+    let now = Sample::take(root)?;
+    let held: u64 = now.modules.iter().map(|(_, size)| size).sum();
+    say!("Kernel        {}", now.release);
+    say!("Loaded now    {} modules, holding {} of memory", now.modules.len(), bytes(held));
+    say!("Ever seen     {} modules, {} hardware IDs", history.modules.len(), history.hardware.len());
+    say!("Learning      {}", readiness(history, config));
+
+    say!("\nTime with something waiting on:");
+    say!("  day          samples     cpu  memory    disk   least free RAM  most swap");
+    for (day, d) in history.days.iter().rev().take(7).rev() {
+        let share = |us: u64| match d.covered {
+            0 => "-".to_string(),
+            secs => format!("{:.1}%", us as f64 / 1e4 / secs as f64),
+        };
+        say!(
+            "  {:<12}{:>8}{:>8}{:>8}{:>8}{:>17}{:>11}",
+            date(*day),
+            d.samples,
+            share(d.stalls.cpu),
+            share(d.stalls.memory),
+            share(d.stalls.io),
+            bytes(d.min_available_kb * 1024),
+            bytes(d.max_swap_kb * 1024)
+        );
+    }
+    Ok(())
+}
+
+fn show_plan(cat: &Catalog, plan: &Plan, history: &History, config: &Config, list: bool) {
+    let size = |names: &mut dyn Iterator<Item = &String>| -> u64 {
+        names.map(|n| cat.modules[n].size).sum()
+    };
+    say!("Kernel {}, {} modules\n", plan.release, cat.modules.len());
+
+    let mut reasons: BTreeMap<&str, usize> = BTreeMap::new();
+    for why in plan.keep.values() {
+        *reasons
+            .entry(match why {
+                Keep::Config => "you asked to keep them",
+                Keep::Used => "seen in use",
+                Keep::Hardware(_) => "match this machine's hardware",
+                Keep::Protected(_) => "protected",
+                Keep::Needed(_) => "needed by another kept module",
+            })
+            .or_default() += 1;
+    }
+    say!("Keep {} ({} on disk)", plan.keep.len(), bytes(size(&mut plan.keep.keys())));
+    for (why, count) in sorted(reasons) {
+        say!("  {count:>5}  {why}");
+    }
+
+    let auto = plan.block.values().filter(|r| **r == Restore::Auto).count();
+    say!("\nCould block {} ({} on disk)", plan.block.len(), bytes(size(&mut plan.block.keys())));
+    say!("  {auto:>5}  drive hardware, and would load again if it appeared");
+    say!("  {:>5}  are loaded by name, and would need your approval", plan.block.len() - auto);
+
+    let mut areas: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+    for name in plan.block.keys() {
+        areas.entry(cat.modules[name].area()).or_default().push(name);
+    }
+    let counts = sorted(areas.iter().map(|(a, n)| (a.as_str(), n.len())).collect());
+    if list {
+        for (area, _) in counts {
+            say!("\n{area}");
+            for name in &areas[area] {
+                say!("  {name}");
+            }
+        }
+    } else {
+        say!("\nMostly from:");
+        for (area, count) in counts.into_iter().take(10) {
+            say!("  {count:>5}  {area}");
+        }
+    }
+    say!("\n{}", readiness(history, config));
+    say!("Blocking makes less kernel code reachable. It does not make the machine faster.");
+}
+
+fn why(cat: &Catalog, history: &History, config: &Config, asked: &str) -> Result<()> {
+    let plan = plan::make(cat, history, config);
+    let names = cat.resolve(asked);
+    if names.is_empty() {
+        if cat.builtin.contains(&normalize(asked)) {
+            say!("{asked} is built into kernel {}, so it cannot be blocked.", cat.release);
+            return Ok(());
+        }
+        bail!("kernel {} has no module called {asked}", cat.release);
+    }
+    for name in names {
+        let module = &cat.modules[&name];
+        say!("{name}  ({}, {} on disk)", module.path, bytes(module.size));
+        if let Some(seen) = history.modules.get(&name) {
+            say!("  Seen from {} to {}.", date(seen.first / DAY), date(seen.last / DAY));
+        }
+        match plan.block.get(&name) {
+            Some(Restore::Auto) => {
+                say!("  Could be blocked. It would load again if its hardware appeared.")
+            }
+            Some(Restore::Ask) => {
+                say!("  Could be blocked. If something asked for it, you would decide.")
+            }
+            None => {
+                // Follow "needed by" up to the module that has a reason of its own.
+                let mut at = name;
+                loop {
+                    match &plan.keep[&at] {
+                        Keep::Needed(by) => {
+                            say!("  {at} is needed by {by}.");
+                            at = by.clone();
+                            continue;
+                        }
+                        Keep::Config => say!("  Kept: your config keeps {at}."),
+                        Keep::Used => say!("  Kept: {at} has been in use."),
+                        Keep::Hardware(id) => say!("  Kept: {at} drives a device here ({id})."),
+                        Keep::Protected(what) => say!("  Kept: {at} is protected ({what})."),
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn backtest(cat: &Catalog, history: &History, config: &Config, after: usize) -> Result<()> {
+    let days: Vec<u64> = history.days.keys().copied().collect();
+    if days.len() <= after {
+        bail!(
+            "needs more than {after} recorded days, and there {} {} so far",
+            if days.len() == 1 { "is" } else { "are" },
+            days.len()
+        );
+    }
+    let cutoff = days[after - 1];
+    let missed = plan::missed(cat, history, config, cutoff);
+    say!("Had blocking started after {}, over the {} recorded days since:\n", date(cutoff), days.len() - after);
+    if missed.block.is_empty() {
+        say!("Nothing that was used would have been blocked.");
+        return Ok(());
+    }
+    for (name, restore) in &missed.block {
+        say!(
+            "  {}  {name:<24} {}",
+            date(history.modules[name].first / DAY),
+            match restore {
+                Restore::Auto => "would have loaded again by itself",
+                Restore::Ask => "would have stopped to ask you",
+            }
+        );
+    }
+    let asked = missed.block.values().filter(|r| **r == Restore::Ask).count();
+    say!("\n{} blocked and then wanted, {asked} of them needing your approval.", missed.block.len());
+    Ok(())
+}
+
+fn readiness(history: &History, config: &Config) -> String {
+    let (days, quiet) = (history.days.len(), history.quiet_days());
+    if days < config.learn_days {
+        format!("Still learning: day {days} of {}.", config.learn_days)
+    } else if quiet < config.quiet_days {
+        format!(
+            "Still learning: new modules keep turning up ({quiet} quiet days of {}).",
+            config.quiet_days
+        )
+    } else {
+        format!("Ready: {days} days recorded, the last {quiet} with nothing new.")
+    }
+}
+
+/// Largest first.
+fn sorted(counts: BTreeMap<&str, usize>) -> Vec<(&str, usize)> {
+    let mut list: Vec<_> = counts.into_iter().collect();
+    list.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    list
+}
+
+fn bytes(n: u64) -> String {
+    match n {
+        0..1024 => format!("{n} B"),
+        1024..1_048_576 => format!("{} KiB", n / 1024),
+        1_048_576..1_073_741_824 => format!("{:.1} MiB", n as f64 / 1_048_576.0),
+        _ => format!("{:.1} GiB", n as f64 / 1_073_741_824.0),
+    }
+}
+
+/// Days since 1970 as YYYY-MM-DD.
+fn date(day: u64) -> String {
+    let leap = |y: u64| (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
+    let (mut year, mut left) = (1970, day);
+    while left >= 365 + leap(year) as u64 {
+        left -= 365 + leap(year) as u64;
+        year += 1;
+    }
+    let mut month = 1;
+    for len in [31, 28 + leap(year) as u64, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+        if left < len {
+            break;
+        }
+        left -= len;
+        month += 1;
+    }
+    format!("{year}-{month:02}-{:02}", left + 1)
+}
+
+fn user_dir(var: &str, fallback: &str) -> Result<PathBuf> {
+    match std::env::var_os(var).filter(|v| !v.is_empty()) {
+        Some(dir) => Ok(dir.into()),
+        None => {
+            Ok(PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?).join(fallback))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::date;
+
+    #[test]
+    fn dates() {
+        assert_eq!(date(0), "1970-01-01");
+        assert_eq!(date(11016), "2000-02-29");
+        assert_eq!(date(20811), "2026-12-24");
+    }
+}

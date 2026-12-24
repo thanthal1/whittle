@@ -1,0 +1,66 @@
+# Design
+
+## Principles
+
+- **Prove it.** A performance change stays only if it clearly beats run-to-run noise.
+- **Undo everything.** whittle writes only its own files and saves what was there.
+- **Cost nothing when idle.** No daemon. A timer records, and the kernel's own module
+  requests trigger everything else.
+- **Never trade security for speed.** CPU mitigations are left alone.
+- **Stand alone.** It works on any distribution and knows nothing about Manifest OS.
+
+## Stages
+
+Each stage has a question that decides whether the next one is worth building.
+
+| | Stage | Question | State |
+|---|---|---|---|
+| 1 | Record, catalog, plan | Does the set of modules in use settle within weeks? | Built, collecting data |
+| 2 | Benchmarks | Can it detect a known change, such as zram on or off? | |
+| 3 | Memory and disk tuning, with undo | Does it clearly help a 4 GB machine over its distribution's defaults? | |
+| 4 | Block and restore modules | Is a wrongly blocked module restored without the user noticing? | |
+| 5 | Choose a `sched_ext` scheduler | Does any beat the default on this machine? | |
+| 6 | Kernel built from the machine's own AutoFDO profile | Does a manual trial gain at least 3% on real work? | |
+
+If stage 3 fails its question, whittle is a hardening tool and should say so.
+
+## How stage 1 decides
+
+A module is kept for the first of these that applies: the config names it, it has been
+seen loaded, it matches hardware seen here, or it is protected. Everything those
+depend on is kept too, soft dependencies included. The rest could be blocked.
+
+Only loadable modules are considered. Leaving out built-in features makes programs fail
+with vague errors that can't be traced back to the cause.
+
+History keeps when each module and device was first and last seen, not every sample.
+That bounds its size, and `backtest` can rebuild what was known on any earlier day.
+
+## Stage 4: blocking
+
+For each module to block, write a modprobe rule:
+
+```
+install foo /usr/lib/whittle/restore foo
+```
+
+A request for `foo` then runs the helper, which logs it, applies the policy, and loads
+the module with `modprobe --ignore-install foo` or refuses. No files move, so package
+updates are unaffected.
+
+- Modules that drive hardware load by themselves and are remembered.
+- Modules that software asks for by name need approval. Any local user can trigger those
+  requests, so restoring them freely would undo the protection.
+
+To settle before building it:
+
+- Does udev run `install` rules on every target distribution?
+- Do thousands of rules slow down boot? Every `modprobe` reads them all.
+- How does the helper ask, when it runs as root with no terminal?
+- A blocked boot must recover: changes are on trial until a boot is confirmed healthy,
+  and a stock boot entry ignores them.
+
+## Working with a configuration manager
+
+Settings live in one TOML file. A later `whittle export` will turn what was learned
+into fixed settings, so a manifest can carry them and give the same result elsewhere.

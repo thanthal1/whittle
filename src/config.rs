@@ -1,0 +1,39 @@
+//! The user's own say: modules to keep or block whatever whittle has learned.
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    /// Always keep these. Names may use * and ?.
+    pub keep: Vec<String>,
+    /// Propose blocking these even if they were used. A module that something
+    /// kept depends on stays anyway.
+    pub block: Vec<String>,
+    /// Days of use to record before a plan counts as ready.
+    pub learn_days: usize,
+    /// Of those, how many must pass at the end with no new module.
+    pub quiet_days: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config { keep: vec![], block: vec![], learn_days: 14, quiet_days: 5 }
+    }
+}
+
+impl Config {
+    /// A missing file means the defaults, unless the user named it.
+    pub fn load(path: &Path, named: bool) -> Result<Config> {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("reading {}", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !named => Ok(Config::default()),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+}

@@ -1,0 +1,8 @@
+[Unit]
+Description=Note which kernel modules and hardware are in use
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/whittle record
+Nice=19
+IOSchedulingClass=idle

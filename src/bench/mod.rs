@@ -3,7 +3,7 @@
 mod stats;
 mod workload;
 
-use crate::sample;
+use crate::{quiet, sample};
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -280,7 +280,9 @@ fn prepare(options: &Options) -> Result<(Vec<Workload>, Option<usize>)> {
         .next()
         .and_then(|l| l.parse().ok())
         .unwrap_or(0.0);
-    if load > std::thread::available_parallelism()?.get() as f64 / 4.0 {
+    // The load is an average over the last minute, so just after freezing it is stale.
+    let quiet = std::env::var_os(quiet::MARK).is_some();
+    if !quiet && load > std::thread::available_parallelism()?.get() as f64 / 4.0 {
         eprintln!("Note: the machine is busy (load {load}). Close what you can for clearer results.");
     }
     if on_battery() {
@@ -313,6 +315,9 @@ fn measure(workload: Workload, fill: Option<usize>, state: &Path) -> Result<f64>
             // SAFETY: this cannot fail and touches no memory of ours.
             if unsafe { libc::geteuid() } != 0 {
                 c.arg("--user");
+            }
+            if std::env::var_os(quiet::MARK).is_some() {
+                c.arg(format!("--slice={}", quiet::SLICE));
             }
             c.args(["--scope", "--quiet", "--collect"])
                 .arg(format!("--property=MemoryMax={BOX}"))

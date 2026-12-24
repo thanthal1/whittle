@@ -56,11 +56,35 @@ On 2026-12-24, with four rounds:
 | eMMC-speed swap against zram | -97.9% (-99.6% to -90.3%) | Better |
 | eMMC-speed swap against itself | -7.6% (-86% to +508%) | Unclear |
 
+### The quiet state
+
+`whittle quiet` freezes other programs with the cgroup freezer instead of restarting into
+a minimal system. Nothing has to be closed, and there is no boot setting that could be
+left behind. The steps are:
+
+1. Start a systemd service on an unused text console. It has to be a service, since the
+   terminal that asked is frozen too.
+2. Write a script that undoes everything to `/run`. systemd runs it whenever the service
+   ends, for any reason, and stops the service at the time limit.
+3. Switch the screen first, while the desktop is awake: it has to agree to let go.
+4. Set the CPU, then freeze `user.slice`, `machine.slice` and most of `system.slice`.
+
+These keep running: systemd and D-Bus, which are needed to come back; services with a
+systemd watchdog, which would be killed as hung; fan control and hardware watchdogs, where
+freezing could overheat or reset the machine; and storage daemons.
+
+`tests/vm/quiet.sh` checks it in virtual machines: success, failure, Ctrl-C, a shell, the
+time limit, whittle being killed, and a desktop that won't give up the screen. Not covered:
+a real graphical desktop, CPU settings on real hardware, and timers that start new
+services midway, which are not frozen.
+
+Kernels still have to be compared across restarts, with `bench run` inside `quiet`.
+
 Known limits:
 
 - Comparing a busy desktop with itself for six rounds gave ranges from about ±10%
   (`save`) to several hundred percent. Stage 6 needs to see 3%, so the noise has to
-  come down first, or those runs need an idle machine.
+  come down first. Whether `quiet` is enough has yet to be measured on real hardware.
 - Boot time is not measured yet.
 
 ### Learned on the way: the thrashing guard

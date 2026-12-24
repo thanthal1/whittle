@@ -13,6 +13,7 @@ mod catalog;
 mod config;
 mod history;
 mod plan;
+mod quiet;
 mod sample;
 
 use anyhow::{bail, Context, Result};
@@ -72,6 +73,22 @@ enum Command {
         #[command(subcommand)]
         command: bench::Bench,
     },
+    /// Freeze everything else for a while, to measure without interference
+    ///
+    /// Switches to a text screen, freezes the desktop, programs, containers and virtual
+    /// machines, and holds the CPU at a steady speed. Everything carries on where it was
+    /// when the command ends. Network connections may drop meanwhile.
+    Quiet(quiet::Quiet),
+    #[command(hide = true)]
+    QuietInside {
+        console: u16,
+        #[arg(long)]
+        shell: bool,
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    #[command(hide = true)]
+    QuietConsole { console: u16 },
 }
 
 fn main() {
@@ -82,6 +99,14 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Command::Quiet(options) => return quiet::run(options),
+        Command::QuietInside { console, shell, command } => {
+            std::process::exit(quiet::inside(console, shell, &command)?)
+        }
+        Command::QuietConsole { console } => return quiet::show_console(console),
+        _ => {}
+    }
     let state = match &cli.state {
         Some(dir) => dir.clone(),
         None => user_dir("XDG_STATE_HOME", ".local/state")?.join("whittle"),
@@ -131,7 +156,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Why { module } => why(&cat, &history, &config, &module)?,
         Command::Backtest { after } => backtest(&cat, &history, &config, after as usize)?,
-        Command::Record | Command::Status | Command::Bench { .. } => unreachable!("handled above"),
+        _ => unreachable!("handled above"),
     }
     Ok(())
 }

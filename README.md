@@ -72,10 +72,35 @@ whittle bench run --as stock
 whittle bench compare stock tuned
 ```
 
-- Close what you can first. On a busy desktop only very large changes stand out.
+- On a busy desktop only very large changes stand out. Use `whittle quiet`, below.
 - The `memory` job runs in a 256 MiB box, so the rest of the machine doesn't notice.
   `--fill-ram` uses all free memory instead.
 - `open` keeps a 256 MiB file in the state directory. `save` writes 64 MiB each time.
+
+## Measure without interference
+
+`whittle quiet` freezes everything else for a while, so nothing gets in the way:
+
+```bash
+whittle quiet                              # runs `whittle bench check`
+whittle quiet -- whittle bench run --as stock
+whittle quiet --shell                      # look around, and type exit to leave
+whittle quiet --dry-run                    # show what it would do
+```
+
+The screen switches to a text console. The desktop, programs, containers and virtual
+machines stop where they are, and the CPU is held at a steady speed with turbo off. When
+the command ends, everything carries on and the results appear in your terminal.
+
+- **Leaving early:** press Ctrl-C on the text screen. It also ends by itself after 30
+  minutes, or `--limit`.
+- **If something goes wrong,** systemd puts everything back, even if whittle is killed.
+  Nothing is stored on disk, so holding the power button always gets you a normal start.
+- **Save your work anyway.** Network connections and calls may drop, clocks inside virtual
+  machines fall behind, and your screen may lock when you return.
+- Frozen programs keep their memory. Close big ones before testing with `--fill-ram`.
+- It runs as root, and asks through sudo. Results saved with `bench run` go to
+  `/var/lib/whittle`: compare them with `whittle --state /var/lib/whittle bench compare`.
 
 ## Settings
 

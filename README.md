@@ -70,6 +70,8 @@ The program you are using goes first:
 - While the disk is busy, others that read or write a lot wait their turn.
 - If you allow it, its memory stays put when memory runs short, and others are swapped out
   instead.
+- While memory gets short, what you left at least five minutes ago is compressed early, so
+  the next program you open doesn't have to wait for room. Only where all swap is zram.
 
 For the processor, others get all that it leaves. On a 12-core laptop, a window drawing 60
 frames a second beside a job that kept every core busy (`tests/focus-speed.sh`, middle of
@@ -98,6 +100,22 @@ machine with 1 GB of memory and storage as slow as cheap eMMC, a stand-in for a 
   in one of the six rounds, which was as slow as without.
 - The disk part needs the `mq-deadline` or `bfq` scheduler, which is usual for everything but
   NVMe. `none` and `adios` take no notice.
+
+Putting idle programs' memory away early, in the same kind of machine with swap on zram. A
+program of 400 MB was left alone, another was in use, and one of 350 MB was opened
+(`tests/vm/focus.sh idle`, middle of four rounds each):
+
+| | Nothing | `whittle focus` |
+|---|---|---|
+| Opening the new program | 0.96 s | **0.38 s** |
+| Coming back to the one left alone | 0.05 s | 0.16 s |
+
+- It begins once less than a third of memory can be had, or less than 2 GB on larger machines.
+  With more to spare than that, it does nothing.
+- It takes three quarters of a program's memory at most, and stops with one that keeps taking
+  it back, such as a build in the background. It needs no root.
+- It makes no extra room in the end: the kernel would compress the same memory, only later.
+- With swap on a disk, or zswap, coming back could take 12 seconds, so there it is left out.
 
 Protecting memory needs root, once. This lets a program in use keep up to a third of it:
 
@@ -277,6 +295,7 @@ block = ["firewire*"]        # propose blocking these even if used
 learn_days = 14              # days to record before a plan counts as ready
 quiet_days = 5               # of those, days at the end with nothing new
 harden = "software"          # let `whittle harden on` block these. Or "all"
+put_away_after = 5           # minutes until focus compresses what you left. 0 for never
 ```
 
 `block` never removes something a kept module depends on. Storage, common

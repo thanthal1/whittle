@@ -16,6 +16,7 @@ mod desktop;
 mod focus;
 mod harden;
 mod history;
+mod idle;
 mod plan;
 mod quiet;
 mod sample;
@@ -143,8 +144,12 @@ fn run(cli: Cli) -> Result<()> {
         Some(dir) => dir.clone(),
         None => user_dir("XDG_STATE_HOME", ".local/state")?.join("whittle"),
     };
+    let config = || match &cli.config {
+        Some(path) => Config::load(path, true),
+        None => Config::load(&user_dir("XDG_CONFIG_HOME", ".config")?.join("whittle/config.toml"), false),
+    };
     if let Command::Focus { command } = cli.command {
-        return focus::run(command, cli.state.as_deref(), &state);
+        return focus::run(command, cli.state.as_deref(), &state, config()?.put_away_after);
     }
     if let Command::Bench { command } = cli.command {
         return bench::run(command, &state);
@@ -184,12 +189,7 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
-    let config = match &cli.config {
-        Some(path) => Config::load(path, true)?,
-        None => {
-            Config::load(&user_dir("XDG_CONFIG_HOME", ".config")?.join("whittle/config.toml"), false)?
-        }
-    };
+    let config = config()?;
     let history = History::load(&state)?;
     if let Command::Harden { command } = cli.command {
         let kernels = match cli.kernel {

@@ -321,6 +321,35 @@ pub fn be_used(seconds: u64, memory: usize, file: &Path) -> Result<Vec<f64>> {
     Ok(took)
 }
 
+/// Act like a program that is left alone and then turned to, which takes a quarter of its
+/// memory at once. Gives how long that took.
+pub fn be_idle(memory: usize, wake: &Path) -> Result<f64> {
+    let mut held = noisy_memory(memory, &mut Random(9));
+    while !wake.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let start = Instant::now();
+    for part in held.chunks_mut(4 * MIB).step_by(4) {
+        part.iter_mut().step_by(PAGE).for_each(|byte| *byte ^= 1);
+    }
+    Ok(start.elapsed().as_secs_f64())
+}
+
+/// Act like a program being opened: fill its memory, reading a part of a file now and then.
+pub fn be_opened(memory: usize, file: &Path) -> Result<f64> {
+    let start = Instant::now();
+    let mut random = Random(10);
+    let file = File::open(file).with_context(|| format!("opening {}", file.display()))?;
+    let parts = (file.metadata()?.len() / PAGE as u64).max(1) as usize;
+    let (mut held, mut buf) = (Vec::with_capacity(memory), vec![0u8; PAGE]);
+    while held.len() < memory {
+        held.extend(noisy_memory(MIB, &mut random));
+        file.read_at(&mut buf, (random.below(parts) * PAGE) as u64)?;
+    }
+    std::hint::black_box(&held);
+    Ok(start.elapsed().as_secs_f64())
+}
+
 /// Go round and round in this much memory, and note in `progress` how many MiB were visited.
 pub fn fill_memory(memory: usize, progress: &Path) -> Result<()> {
     let mut held = noisy_memory(memory, &mut Random(8));

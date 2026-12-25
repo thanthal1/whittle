@@ -1,0 +1,65 @@
+#!/bin/sh
+# The first program in the virtual machines of tests/vm/idle.sh. /settings says what to run.
+export PATH=/bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null
+mount -t cgroup2 -o nsdelegate,memory_recursiveprot cg /sys/fs/cgroup
+for m in /modules/*.ko; do insmod $m; done
+. /settings
+swap=$(cat /proc/cmdline); swap=${swap##*swap=}
+echo 0 >/sys/kernel/mm/lru_gen/min_ttl_ms
+mount /dev/vda /data
+case $swap in
+    zram*) echo 1G >/sys/block/zram0/disksize; mkswap /dev/zram0 >/dev/null; swapon /dev/zram0
+        echo 0 >/proc/sys/vm/page-cluster ;;
+    *) mkswap /dev/vdb >/dev/null; swapon /dev/vdb ;;
+esac
+case $swap in
+    zswap) echo Y >/sys/module/zswap/parameters/enabled || echo "no zswap" ;;
+esac
+g=/sys/fs/cgroup
+echo "+cpu +io +memory" >$g/cgroup.subtree_control
+usual=$(cat /proc/sys/vm/swappiness)
+
+run() { group=$1; shift; sh -c "echo 0 >$g/$group/cgroup.procs; exec \"\$@\"" run "$@"; }
+one() {
+    rm -f /tmp/wake; mkdir $g/idle $g/used $g/new
+    echo $usual >/proc/sys/vm/swappiness
+    case $1 in *150) echo 150 >/proc/sys/vm/swappiness ;; esac
+    run idle whittle bench idle 400 /tmp/wake >/tmp/idle &
+    sleep 2
+    run used whittle bench used 13 150 /data/program >/tmp/used &
+    sleep 1
+    case $1 in
+        early*)
+            # In small steps, until a quarter is left. As whittle could, without root.
+            i=0
+            while [ $i -lt 40 ] && [ $(($(cat $g/idle/memory.current) >> 20)) -gt 100 ]; do
+                echo "16M swappiness=max" 2>/dev/null >$g/idle/memory.reclaim
+                sleep 0.1; i=$((i + 1))
+            done 2>/dev/null ;;
+    esac
+    sleep 0.2
+    while read -r up _; do :; done </proc/uptime
+    until [ $(( ${up%.*} )) -ge $((begun + 9)) ]; do sleep 0.1; read -r up _ </proc/uptime; done
+    left=$(($(cat $g/idle/memory.current) >> 20))
+    opened=$(run new whittle bench launch 350 /data/program)
+    sleep 1
+    echo >/tmp/wake
+    until [ -s /tmp/idle ]; do sleep 0.1; done
+    until [ -s /tmp/used ]; do sleep 0.1; done
+    echo "result $swap $1 $opened $(cat /tmp/used) $(cat /tmp/idle) $left"
+    wait
+    rmdir $g/idle $g/used $g/new
+    rm -f /tmp/idle /tmp/used
+    sync; echo 3 >/proc/sys/vm/drop_caches
+}
+round=0
+while [ $round -lt $rounds ]; do
+    order=$setups
+    if [ $((round % 2)) = 1 ]; then order=; for s in $setups; do order="$s $order"; done; fi
+    for s in $order; do read -r up _ </proc/uptime; begun=${up%.*}; one $s; done
+    round=$((round + 1))
+done
+echo "=== end"
+echo o >/proc/sysrq-trigger
+sleep 60

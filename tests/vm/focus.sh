@@ -9,10 +9,13 @@
 # with the permission in systemd/focus-memory-*.conf. Takes about two minutes. Needs an
 # Arch-based host with qemu and fakeroot.
 #
-# Usage: tests/vm/focus.sh [disk|memory]
+# `idle` is about programs that were left: a 400 MB one is, another is in use, and a third is
+# opened, with swap on zram. `guards` checks when memory must not be put away.
+#
+# Usage: tests/vm/focus.sh [disk|memory|idle|guards]...
 set -euo pipefail
 jobs=("$@")
-[ $# -gt 0 ] || jobs=(disk memory)
+[ $# -gt 0 ] || jobs=(disk memory idle guards)
 cd "$(dirname "$0")/../.."
 lab=$PWD/target/lab/focus-vm
 rm -rf "${lab:?}"
@@ -22,6 +25,18 @@ cargo build --release --quiet
 install -Dm755 tests/vm/focus/inside.sh "$add/usr/lib/whittle-test"
 install -Dm644 tests/focus/desktop.py "$add/usr/lib/desktop.py"
 install -Dm644 tests/vm/focus-disk/job "$add/usr/lib/disk-job"
+install -Dm644 tests/vm/focus/idle.sh "$add/usr/lib/idle.sh"
+modules=/usr/lib/modules/$(uname -r)
+mkdir -p "$add/usr/lib/zram"
+line=$(grep '/zram\.ko' "$modules/modules.dep")
+order=0
+for module in $(echo "${line#*:}" | tr ' ' '\n' | tac) "${line%%:*}"; do
+    order=$((order + 1))
+    case $module in
+        *.zst) zstd -dqo "$add/usr/lib/zram/$order.ko" "$modules/$module" ;;
+        *) xz -dcf "$modules/$module" >"$add/usr/lib/zram/$order.ko" ;;
+    esac
+done
 units=$add/etc/systemd/system
 for slice in user user-; do install -Dm644 systemd/focus-memory-slice.conf "$units/$slice.slice.d/whittle.conf"; done
 install -Dm644 systemd/focus-memory-service.conf "$units/user@.service.d/whittle.conf"
@@ -47,8 +62,8 @@ done
 wait
 failed=0
 for job in "${jobs[@]}"; do
-    echo; echo "=== beside a job that needs the $job"
-    tr -d '\r' <"$lab/log-$job" | grep -aE '^(  (ok|FAIL)|focus |      )' || true
+    echo; echo "=== $job"
+    tr -d '\r' <"$lab/log-$job" | grep -aE '^(  (ok|FAIL)|focus |===|      )' || true
     grep -aq '^=== all passed' "$lab/log-$job" || { echo "Failed. See $lab/log-$job" >&2; failed=1; }
 done
 exit $failed

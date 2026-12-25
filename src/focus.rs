@@ -28,6 +28,7 @@
 
 use crate::cores::{self, place, placement};
 use crate::desktop::{self, Desktop, Window};
+use crate::idle;
 use anyhow::{ensure, Context, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
@@ -76,12 +77,16 @@ pub enum Focus {
         /// Watch the programs in this slice
         #[arg(long, default_value = "app.slice")]
         slice: String,
+        /// Put memory away after this many seconds, instead of what the config says
+        #[arg(long, hide = true)]
+        put_away_after: Option<u64>,
     },
     #[command(hide = true)]
     Undo,
 }
 
-pub fn run(command: Focus, notes: Option<&Path>, history: &Path) -> Result<()> {
+/// `put_away_after` is what the config says, in minutes.
+pub fn run(command: Focus, notes: Option<&Path>, history: &Path, put_away_after: u64) -> Result<()> {
     let own = runtime_dir(history);
     let given = notes;
     let notes = notes.unwrap_or(&own);
@@ -116,7 +121,9 @@ pub fn run(command: Focus, notes: Option<&Path>, history: &Path) -> Result<()> {
             Ok(())
         }
         Focus::Keep => keep(notes, given),
-        Focus::Watch { slice } => watch(&slice, changes()?, history),
+        Focus::Watch { slice, put_away_after: seconds } => {
+            watch(&slice, changes()?, history, Duration::from_secs(seconds.unwrap_or(put_away_after * 60)))
+        }
         Focus::Undo => changes()?.undo(),
     }
 }
@@ -241,7 +248,7 @@ fn end(pid: u32, notes: &Path) -> Result<()> {
     Ok(())
 }
 
-fn name_of(pid: u32) -> String {
+pub fn name_of(pid: u32) -> String {
     fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim().to_string()
 }
 
@@ -726,7 +733,7 @@ fn set(unit: &str, property: &str, value: &str) -> Result<()> {
     systemctl(&["set-property", "--runtime", "--", unit, &format!("{property}={value}")]).map(drop)
 }
 
-fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
+fn watch(slice: &str, mut changes: Changes, history: &Path, put_away_after: Duration) -> Result<()> {
     let desktop = Desktop::find()?;
     println!("Asking {} which window is in use", desktop.name);
     // Where the programs are that can be given a share. None can without systemd.
@@ -756,6 +763,7 @@ fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
         let _ = fs::write(root.join(me).join("memory.min"), changes.protect.to_string());
     }
 
+    let left = (managed && !put_away_after.is_zero()).then(|| idle::start(root.clone(), put_away_after));
     let news = desktop.follow();
     let mut sound = Sound { root: root.clone(), pids: BTreeSet::new(), asked: None };
     let (mut others, mut itself, mut disk) = (Busy::default(), Busy::default(), Busy::default());
@@ -770,9 +778,12 @@ fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
             // Most changes are only to a title. No window at all means a menu or an empty
             // screen, and says nothing about what is wanted next.
             if !now.is_empty() && now != front.window {
-                front = Front::new(&root, now);
+                let last = std::mem::replace(&mut front, Front::new(&root, now));
                 if managed && !front.pids.is_empty() && front.units.is_empty() {
                     front.move_out(&root, slice);
+                }
+                if let Some(left) = &left {
+                    left.turn(last.units, front.units.iter().cloned());
                 }
                 itself = Busy::default();
                 let mut using: Vec<String> = front.pids.iter().map(|pid| name_of(*pid)).collect();
@@ -1154,7 +1165,7 @@ fn sound_processes(all: &[Value]) -> BTreeSet<u32> {
 }
 
 /// A unit's name without systemd's escapes, such as `\x2d` for a dash.
-fn readable(unit: &str) -> String {
+pub fn readable(unit: &str) -> String {
     let mut out = String::new();
     let mut rest = unit;
     while let Some((start, after)) = rest.split_once("\\x") {

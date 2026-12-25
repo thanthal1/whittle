@@ -23,6 +23,11 @@ use() { echo "$1" >/run/lab/focused.new; mv /run/lab/focused.new /run/lab/focuse
 
 mkdir /run/lab; use 0
 python3 /usr/lib/desktop.py /run/lab & until [ -S $NIRI_SOCKET ]; do sleep 0.1; done
+if [ $job = idle ] || [ $job = guards ]; then
+    . /usr/lib/idle.sh
+    [ $failed != 0 ] || echo "=== all passed"
+    echo o >/proc/sysrq-trigger; sleep 60
+fi
 start wt-idle sleep 1000
 echo "      typical, 95% and worst wait in ms; and what the job got done, in MiB"
 for setup in off on on off off on; do

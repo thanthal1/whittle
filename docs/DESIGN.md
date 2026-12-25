@@ -334,6 +334,33 @@ Known limits:
 - Where all cores are alike, or run one thread each, the parts that do not apply are left
   out. That has not been measured.
 
+### Idle memory, put away early
+
+The kernel swaps out what was used longest ago, but only once a program asks for memory, which
+then waits. Meta's Senpai and Nexora do it ahead of time. Whether that helps was measured
+first, in virtual machines with 1 GB of memory (`tests/vm/idle.sh`, middle of four rounds). A
+program of 400 MB is left alone, another is in use, and one of 350 MB is opened. Times in ms:
+
+| Swap | | To open | Worst wait in the one in use | To come back to a quarter of the idle one |
+|---|---|---|---|---|
+| zram | nothing | 1519 to 1601 | 21 to 36 | 28 to 38 |
+| | `vm.swappiness` at 150 | 846 | 70 | 14 |
+| | **put away early** | **462 to 491** | 5 to 8 | 145 to 150 |
+| zswap, then a disk | nothing | 1760 | 79 | 47 |
+| | put away early | 398 | 74 | **12109** |
+| a slow disk | nothing | 3203 | 2447 | 2130 |
+| | put away early | 389 | 676 | **12962** |
+
+- So only with zram. zswap handed nearly all of it on to the disk at once: of 400 MB swapped
+  out, 23 were still in memory. Its shrinker is on by default in the kernel used here.
+- `focus` knows which program was in use when. Those that never were, such as services, are
+  not touched.
+- It asks for 8 MiB at a time (`memory.reclaim` with `swappiness=max`, for programs' own memory
+  and no files), in a thread that only gets processor time nobody else wants.
+- A program that takes back more than a quarter of what was put away must be working, and
+  keeps the rest until it has been in use again.
+- Not measured: real programs, a slow processor, and whether five minutes is the best choice.
+
 ### Every desktop
 
 There is no one way to ask which window is in use, so these are tried in turn: niri's, Sway's

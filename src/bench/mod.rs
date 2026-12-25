@@ -72,6 +72,12 @@ pub enum Bench {
     /// Go round in this many MiB of memory until stopped
     #[command(hide = true)]
     Fill { memory: usize, progress: PathBuf },
+    /// Act like a program that is left alone with this many MiB, until the file `wake` is there
+    #[command(hide = true)]
+    Idle { memory: usize, wake: PathBuf },
+    /// Act like a program being opened, which fills this many MiB and reads parts of this file
+    #[command(hide = true)]
+    Launch { memory: usize, file: PathBuf },
 }
 
 #[derive(Args)]
@@ -138,6 +144,14 @@ pub fn run(command: Bench, state: &Path) -> Result<()> {
             took.sort_by(f64::total_cmp);
             let at = |percent| took[(took.len() - 1) * percent / 100] * 1e3;
             say!("{:.1} {:.1} {:.1}", at(50), at(95), at(100));
+            Ok(())
+        }
+        Bench::Idle { memory, wake } => {
+            say!("{:.1}", workload::be_idle(memory * MIB, &wake)? * 1e3);
+            Ok(())
+        }
+        Bench::Launch { memory, file } => {
+            say!("{:.1}", workload::be_opened(memory * MIB, &file)? * 1e3);
             Ok(())
         }
         Bench::Fill { memory, progress } => workload::fill_memory(memory * MIB, &progress),

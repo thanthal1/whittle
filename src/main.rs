@@ -8,6 +8,7 @@ macro_rules! say {
     };
 }
 
+mod battery;
 mod bench;
 mod catalog;
 mod config;
@@ -86,6 +87,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show what drains the battery, and measure whether power settings help
+    Battery {
+        #[command(subcommand)]
+        command: Option<battery::Battery>,
+    },
     /// Measure whether a change helps, or is just noise
     Bench {
         #[command(subcommand)]
@@ -150,6 +156,9 @@ fn run(cli: Cli) -> Result<()> {
     };
     if let Command::Focus { command } = cli.command {
         return focus::run(command, cli.state.as_deref(), &state, config()?.put_away_after);
+    }
+    if let Command::Battery { command } = cli.command {
+        return battery::run(command, &cli.root);
     }
     if let Command::Bench { command } = cli.command {
         return bench::run(command, &state);

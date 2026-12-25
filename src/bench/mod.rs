@@ -1,6 +1,6 @@
 //! Compares two setups by running the same small jobs under each, in turns.
 
-mod stats;
+pub mod stats;
 pub mod workload;
 
 use crate::{quiet, sample};

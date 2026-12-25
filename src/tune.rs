@@ -437,7 +437,7 @@ fn disks_capped(root: &Path) -> bool {
         .any(|rules| rules.lines().any(|l| !l.trim_start().starts_with('#') && l.contains("bdi/max_bytes")))
 }
 
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
     for word in text.split_whitespace() {
         let line = lines.last_mut().expect("never empty");

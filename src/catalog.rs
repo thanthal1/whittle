@@ -18,6 +18,8 @@ pub struct Module {
     pub size: u64,
     /// Whether some hardware ID loads it.
     pub hardware: bool,
+    /// Whether it answers to other names, which software can ask for.
+    pub software: bool,
 }
 
 impl Module {
@@ -76,9 +78,10 @@ impl Catalog {
             };
             let (pattern, module) = (normalize(pattern), normalize(module));
             let bus = bus_of(&pattern).to_string();
-            if is_hardware(&pattern) {
-                if let Some(m) = cat.modules.get_mut(&module) {
-                    m.hardware = true;
+            if let Some(m) = cat.modules.get_mut(&module) {
+                match is_hardware(&pattern) {
+                    true => m.hardware = true,
+                    false => m.software = true,
                 }
             }
             cat.aliases.entry(bus).or_default().push((pattern, module));
@@ -107,6 +110,18 @@ impl Catalog {
         Ok(cat)
     }
 
+    /// Adds everything that these depend on.
+    pub fn add_needed(&self, names: &mut BTreeSet<String>) {
+        let mut queue: Vec<String> = names.iter().cloned().collect();
+        while let Some(module) = queue.pop().and_then(|name| self.modules.get(&name)) {
+            for dep in module.deps.iter().chain(&module.soft_deps) {
+                if self.modules.contains_key(dep) && names.insert(dep.clone()) {
+                    queue.push(dep.clone());
+                }
+            }
+        }
+    }
+
     /// The modules a name loads: itself, or whatever claims it as an alias.
     pub fn resolve(&self, name: &str) -> Vec<String> {
         let name = normalize(name);
@@ -125,9 +140,15 @@ impl Catalog {
     }
 }
 
-/// Where a release keeps its modules. Not every distribution has merged /usr.
+/// Where kernels keep their modules. Not every distribution has merged /usr, and the last two
+/// are NixOS.
+pub const MODULE_DIRS: [&str; 4] = [
+    "usr/lib/modules", "lib/modules",
+    "run/booted-system/kernel-modules/lib/modules", "run/current-system/kernel-modules/lib/modules",
+];
+
 fn module_dir(root: &Path, release: &str) -> Result<PathBuf> {
-    ["usr/lib/modules", "lib/modules"]
+    MODULE_DIRS
         .iter()
         .map(|d| root.join(d).join(release))
         .find(|d| d.join("modules.dep").exists())

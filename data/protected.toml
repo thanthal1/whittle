@@ -30,7 +30,11 @@ names = ["virtio_*", "i2c_hid*", "i2c_designware*", "intel_lpss*", "xen_*"]
 [[group]]
 why = "keyboard or mouse"
 paths = ["kernel/drivers/input/keyboard/", "kernel/drivers/input/serio/", "kernel/drivers/input/mouse/"]
-names = ["hid", "hid_generic", "usbhid", "evdev", "uinput", "hid_multitouch"]
+names = [
+  "hid", "hid_generic", "usbhid", "evdev", "uinput", "hid_multitouch",
+  # Over Bluetooth, and headsets.
+  "hidp", "uhid", "rfcomm",
+]
 
 [[group]]
 why = "graphics"

@@ -157,6 +157,11 @@ impl History {
         });
     }
 
+    /// Whether enough was recorded to go by.
+    pub fn ready(&self, config: &crate::config::Config) -> bool {
+        self.days.len() >= config.learn_days && self.quiet_days() >= config.quiet_days
+    }
+
     /// The history as it stood at the end of `day`.
     pub fn until(&self, day: u64) -> History {
         let known = |m: &BTreeMap<String, Seen>| {

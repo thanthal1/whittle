@@ -5,6 +5,15 @@ use serde::Deserialize;
 use std::fs;
 use std::path::Path;
 
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    /// What any program could have loaded by asking for it. New hardware still works.
+    Software,
+    /// Drivers for hardware that was never seen here too.
+    All,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
@@ -13,6 +22,8 @@ pub struct Config {
     /// Propose blocking these even if they were used. A module that something
     /// kept depends on stays anyway.
     pub block: Vec<String>,
+    /// How much `whittle harden on` blocks. Without this it blocks nothing.
+    pub harden: Option<Level>,
     /// Days of use to record before a plan counts as ready.
     pub learn_days: usize,
     /// Of those, how many must pass at the end with no new module.
@@ -21,7 +32,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { keep: vec![], block: vec![], learn_days: 14, quiet_days: 5 }
+        Config { keep: vec![], block: vec![], harden: None, learn_days: 14, quiet_days: 5 }
     }
 }
 

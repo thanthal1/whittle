@@ -1,11 +1,11 @@
 //! Decides which modules this machine needs, and why. Works only on what it is
 //! given and changes nothing, so a plan can be replayed against the past.
 
-use crate::catalog::{glob, normalize, Catalog};
-use crate::config::Config;
+use crate::catalog::{glob, normalize, Catalog, Module};
+use crate::config::{Config, Level};
 use crate::history::History;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,21 +22,23 @@ pub enum Keep {
     Needed(String),
 }
 
-/// What should happen if a blocked module is asked for after all.
+/// Who could have an unused module loaded.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Restore {
-    /// It drives hardware, so someone plugged something in. Load it.
-    Auto,
-    /// Software asked by name, which an attacker can do too. Ask first.
-    Ask,
+pub enum Reach {
+    /// Someone who plugs something in.
+    Hardware,
+    /// Any program, by asking for what it provides.
+    Software,
+    /// Only a driver that needs it, for hardware that is not here.
+    Driver,
 }
 
 #[derive(Debug, Default, Serialize)]
 pub struct Plan {
     pub release: String,
     pub keep: BTreeMap<String, Keep>,
-    pub block: BTreeMap<String, Restore>,
+    pub block: BTreeMap<String, Reach>,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +78,10 @@ pub fn make(cat: &Catalog, history: &History, config: &Config) -> Plan {
             keep.entry(name).or_insert_with(|| Keep::Hardware(id.clone()));
         }
     }
+    // Built for this machine or added by a package, so somebody wanted it.
+    for (name, _) in cat.modules.iter().filter(|(n, m)| wanted(n) && !m.path.starts_with("kernel/")) {
+        keep.entry(name.clone()).or_insert_with(|| Keep::Protected("installed separately".into()));
+    }
     for group in protected() {
         for (name, module) in cat.modules.iter().filter(|(n, _)| wanted(n)) {
             if group.paths.iter().any(|p| module.path.starts_with(p))
@@ -103,19 +109,37 @@ pub fn make(cat: &Catalog, history: &History, config: &Config) -> Plan {
         .modules
         .iter()
         .filter(|(name, _)| !keep.contains_key(*name))
-        .map(|(name, m)| (name.clone(), if m.hardware { Restore::Auto } else { Restore::Ask }))
+        .map(|(name, m)| (name.clone(), reach(m)))
         .collect();
     Plan { release: cat.release.clone(), keep, block }
 }
 
-/// Modules that a plan made at the end of `day` would have blocked, and that
-/// were then used. This is what pruning on that day would have run into.
-pub fn missed(cat: &Catalog, history: &History, config: &Config, day: u64) -> Plan {
-    let mut plan = make(cat, &history.until(day), config);
-    plan.block.retain(|name, _| {
-        history.modules.get(name).is_some_and(|s| s.last / crate::history::DAY > day)
-    });
-    plan
+fn reach(module: &Module) -> Reach {
+    let of_drivers = ["kernel/drivers/", "kernel/sound/"].iter().any(|p| module.path.starts_with(p));
+    match module {
+        m if m.hardware => Reach::Hardware,
+        m if of_drivers && !m.software => Reach::Driver,
+        _ => Reach::Software,
+    }
+}
+
+/// What to refuse at this level.
+pub fn refused(cat: &Catalog, plan: &Plan, level: Level) -> BTreeSet<String> {
+    let chosen = |name: &String| match level {
+        Level::All => plan.block.contains_key(name),
+        Level::Software => plan.block.get(name) == Some(&Reach::Software),
+    };
+    // Refusing something that a driver needs would refuse the driver as well.
+    let mut open: BTreeSet<String> = cat.modules.keys().filter(|name| !chosen(name)).cloned().collect();
+    cat.add_needed(&mut open);
+    cat.modules.keys().filter(|name| !open.contains(*name)).cloned().collect()
+}
+
+/// Modules that would have been refused from the end of `day` on, and that were then used.
+pub fn missed(cat: &Catalog, history: &History, config: &Config, level: Level, day: u64) -> BTreeSet<String> {
+    let mut refused = refused(cat, &make(cat, &history.until(day), config), level);
+    refused.retain(|name| history.modules.get(name).is_some_and(|s| s.last / crate::history::DAY > day));
+    refused
 }
 
 #[cfg(test)]

@@ -92,8 +92,8 @@ fn keeps_what_is_used_owned_protected_or_needed() {
     assert!(m.run(&["why", "wifi"]).contains("drives a device here"));
     assert!(m.run(&["why", "helper"]).contains("needed by wifi"));
     assert!(m.run(&["why", "ext4"]).contains("protected (common filesystem)"));
-    assert!(m.run(&["why", "gadget"]).contains("would load again if its hardware appeared"));
-    assert!(m.run(&["why", "net-pf-2-proto-132"]).contains("you would decide"));
+    assert!(m.run(&["why", "gadget"]).contains("drives hardware that was not seen here"));
+    assert!(m.run(&["why", "net-pf-2-proto-132"]).contains("Any program could have it loaded"));
     assert!(m.run(&["why", "serial_core"]).contains("built into"));
     assert!(m.run(&["status"]).contains("5.0%"), "50s of stalls in 1000s");
 }
@@ -165,6 +165,50 @@ fn backtest_finds_what_blocking_would_have_hit() {
     );
     fs::write(Path::new(&m.state()).join("history.json"), text).unwrap();
     let out = m.run(&["backtest", "--after", "1"]);
-    assert!(out.contains("2 blocked and then wanted, 1 of them needing your approval"), "{out}");
+    assert!(out.contains("sctp") && out.contains("1 would have been refused"), "{out}");
+    assert!(!out.contains("gadget"), "hardware still loads at the level that is suggested: {out}");
+    m.write("config/whittle/config.toml", "harden = \"all\"\n");
+    assert!(m.run(&["backtest", "--after", "1"]).contains("2 would have been refused"));
     assert!(!out.contains("ext4"), "protected modules are never blocked: {out}");
+}
+
+#[test]
+fn hardens_only_as_configured_and_can_be_undone() {
+    let m = Machine::new("harden");
+    // `common` is asked for by name, and a driver for hardware that is not here needs it.
+    let lib = "usr/lib/modules/6.2-new";
+    m.write(
+        &format!("{lib}/modules.dep"),
+        "kernel/net/sctp/sctp.ko:\nkernel/net/rds.ko: kernel/net/rds-lib.ko\nkernel/net/rds-lib.ko:\n\
+         kernel/net/common.ko:\nkernel/drivers/usb/misc/gadget.ko: kernel/net/common.ko\n\
+         updates/dkms/own.ko:\nkernel/net/mine.ko:\n",
+    );
+    m.write(&format!("{lib}/modules.alias"), "alias usb:v1D6Bp* gadget\nalias net-pf-21 rds\n");
+    m.write("etc/modprobe.d/other.conf", "install mine /bin/true\n");
+    m.write("proc/cmdline", "quiet\n");
+    m.run(&["record"]);
+    let rules = m.0.join("etc/modprobe.d/whittle.conf");
+    let blocked = || -> Vec<String> {
+        let text = fs::read_to_string(&rules).unwrap_or_default();
+        text.lines().filter_map(|l| Some(l.strip_prefix("install ")?.split(' ').next()?.to_string())).collect()
+    };
+
+    assert!(m.try_run(&["harden", "on", "--now"]).1.contains("not set up"));
+    m.write("config/whittle/config.toml", "harden = \"software\"\n");
+    assert!(m.try_run(&["harden", "on"]).1.contains("Still learning"));
+    assert!(blocked().is_empty());
+    assert!(m.run(&["harden", "on", "--print"]).contains("install sctp "));
+    assert!(blocked().is_empty(), "printing changes nothing");
+
+    m.run(&["harden", "on", "--now"]);
+    assert_eq!(blocked(), ["rds", "rds_lib", "sctp"], "not `common`, `own` or `mine`");
+    m.run(&["harden", "allow", "net-pf-21"]);
+    assert_eq!(blocked(), ["sctp"], "with what it needs");
+    m.write("config/whittle/config.toml", "harden = \"all\"\n");
+    m.run(&["harden", "on", "--now"]);
+    assert_eq!(blocked(), ["common", "gadget", "sctp"], "what was allowed stays allowed");
+    assert!(m.run(&["harden", "status"]).contains("Allowed by you: rds"));
+    m.run(&["harden", "off"]);
+    assert!(!rules.exists());
+    assert!(m.run(&["harden", "status"]).contains("Off."));
 }

@@ -1,5 +1,5 @@
 //! whittle learns how a machine uses its kernel, then fits the kernel to it.
-//! It records and advises, and changes nothing unless told to with `quiet` or `focus`.
+//! It records and advises, and changes nothing unless told to with `quiet`, `focus` or `harden`.
 
 /// Print a line, and stop quietly if the reader has gone, as with `| head`.
 macro_rules! say {
@@ -13,6 +13,7 @@ mod catalog;
 mod config;
 mod cores;
 mod focus;
+mod harden;
 mod history;
 mod plan;
 mod quiet;
@@ -22,15 +23,15 @@ mod tune;
 use anyhow::{bail, Context, Result};
 use catalog::{normalize, Catalog};
 use clap::{Parser, Subcommand};
-use config::Config;
+use config::{Config, Level};
 use history::{History, DAY};
-use plan::{Keep, Plan, Restore};
+use plan::{Keep, Plan, Reach};
 use sample::Sample;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(version, about = "Learns how this machine uses its kernel, then fits the kernel to it.\n\nIt records and advises, and changes nothing unless told to with quiet or focus.")]
+#[command(version, about = "Learns how this machine uses its kernel, then fits the kernel to it.\n\nIt records and advises, and changes nothing unless told to with quiet, focus or harden.")]
 struct Cli {
     /// Where to keep what was learned [default: ~/.local/state/whittle]
     #[arg(long, global = true, value_name = "DIR")]
@@ -101,6 +102,13 @@ enum Command {
     Focus {
         #[command(subcommand)]
         command: focus::Focus,
+    },
+    /// Refuse to load kernel modules this machine never needed, for security
+    ///
+    /// Off unless the config has a `harden` setting. It does not make the machine faster.
+    Harden {
+        #[command(subcommand)]
+        command: harden::Harden,
     },
     #[command(hide = true)]
     QuietInside {
@@ -182,6 +190,13 @@ fn run(cli: Cli) -> Result<()> {
         }
     };
     let history = History::load(&state)?;
+    if let Command::Harden { command } = cli.command {
+        let kernels = match cli.kernel {
+            Some(release) => vec![release],
+            None => harden::installed_kernels(&cli.root),
+        };
+        return harden::run(command, &cli.root, history, &config, &kernels);
+    }
     if history.days.is_empty() {
         bail!("nothing recorded yet. Run `whittle record` first");
     }
@@ -270,10 +285,11 @@ fn show_plan(cat: &Catalog, plan: &Plan, history: &History, config: &Config, lis
         say!("  {count:>5}  {why}");
     }
 
-    let auto = plan.block.values().filter(|r| **r == Restore::Auto).count();
     say!("\nCould block {} ({} on disk)", plan.block.len(), bytes(size(&mut plan.block.keys())));
-    say!("  {auto:>5}  drive hardware, and would load again if it appeared");
-    say!("  {:>5}  are loaded by name, and would need your approval", plan.block.len() - auto);
+    let count = |reach| plan.block.values().filter(|r| **r == reach).count();
+    say!("  {:>5}  could be loaded by any program that asks", count(Reach::Software));
+    say!("  {:>5}  drive hardware that was not seen here", count(Reach::Hardware));
+    say!("  {:>5}  are parts of such drivers", count(Reach::Driver));
 
     let mut areas: BTreeMap<String, Vec<&String>> = BTreeMap::new();
     for name in plan.block.keys() {
@@ -295,6 +311,9 @@ fn show_plan(cat: &Catalog, plan: &Plan, history: &History, config: &Config, lis
     }
     say!("\n{}", readiness(history, config));
     say!("Blocking makes less kernel code reachable. It does not make the machine faster.");
+    let refused = |level| plan::refused(cat, plan, level).len();
+    say!("\nTo block them, see `whittle harden --help`. harden = \"software\" would refuse {} for this", refused(Level::Software));
+    say!("kernel, and leaves everything that hardware may need. harden = \"all\" would refuse {}.", refused(Level::All));
 }
 
 fn why(cat: &Catalog, history: &History, config: &Config, asked: &str) -> Result<()> {
@@ -314,12 +333,9 @@ fn why(cat: &Catalog, history: &History, config: &Config, asked: &str) -> Result
             say!("  Seen from {} to {}.", date(seen.first / DAY), date(seen.last / DAY));
         }
         match plan.block.get(&name) {
-            Some(Restore::Auto) => {
-                say!("  Could be blocked. It would load again if its hardware appeared.")
-            }
-            Some(Restore::Ask) => {
-                say!("  Could be blocked. If something asked for it, you would decide.")
-            }
+            Some(Reach::Hardware) => say!("  Could be blocked. It drives hardware that was not seen here."),
+            Some(Reach::Software) => say!("  Could be blocked. Any program could have it loaded now."),
+            Some(Reach::Driver) => say!("  Could be blocked. It is part of drivers for other hardware."),
             None => {
                 // Follow "needed by" up to the module that has a reason of its own.
                 let mut at = name;
@@ -353,38 +369,30 @@ fn backtest(cat: &Catalog, history: &History, config: &Config, after: usize) -> 
         );
     }
     let cutoff = days[after - 1];
-    let missed = plan::missed(cat, history, config, cutoff);
+    let level = config.harden.unwrap_or(Level::Software);
+    let missed = plan::missed(cat, history, config, level, cutoff);
     say!("Had blocking started after {}, over the {} recorded days since:\n", date(cutoff), days.len() - after);
-    if missed.block.is_empty() {
-        say!("Nothing that was used would have been blocked.");
-        return Ok(());
+    for name in &missed {
+        say!("  {}  {name}", date(history.modules[name].first / DAY));
     }
-    for (name, restore) in &missed.block {
-        say!(
-            "  {}  {name:<24} {}",
-            date(history.modules[name].first / DAY),
-            match restore {
-                Restore::Auto => "would have loaded again by itself",
-                Restore::Ask => "would have stopped to ask you",
-            }
-        );
+    match missed.len() {
+        0 => say!("Nothing that was used would have been refused."),
+        n => say!("\n{n} would have been refused, until you allowed {}.", if n == 1 { "it" } else { "them" }),
     }
-    let asked = missed.block.values().filter(|r| **r == Restore::Ask).count();
-    say!("\n{} blocked and then wanted, {asked} of them needing your approval.", missed.block.len());
     Ok(())
 }
 
 fn readiness(history: &History, config: &Config) -> String {
     let (days, quiet) = (history.days.len(), history.quiet_days());
-    if days < config.learn_days {
+    if history.ready(config) {
+        format!("Ready: {days} days recorded, the last {quiet} with nothing new.")
+    } else if days < config.learn_days {
         format!("Still learning: day {days} of {}.", config.learn_days)
-    } else if quiet < config.quiet_days {
+    } else {
         format!(
             "Still learning: new modules keep turning up ({quiet} quiet days of {}).",
             config.quiet_days
         )
-    } else {
-        format!("Ready: {days} days recorded, the last {quiet} with nothing new.")
     }
 }
 

@@ -37,13 +37,14 @@ use anyhow::{ensure, Context, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const UNIT: &str = "whittle-focus";
@@ -348,6 +349,11 @@ struct Changes {
     protect: u64,
     #[serde(skip)]
     scheduler: Scheduler,
+    /// Those that were marked and placed already. What they start is so from the beginning.
+    #[serde(skip)]
+    marked_already: BTreeSet<u32>,
+    #[serde(skip)]
+    placed_already: BTreeSet<u32>,
 }
 
 impl Changes {
@@ -460,7 +466,7 @@ impl Changes {
 
     fn nobody_waits(&mut self) -> Result<()> {
         if self.disk {
-            self.stop_waiting(processes().into_keys());
+            self.stop_waiting(Processes::now().pids());
             self.disk = false;
             self.save()?;
         }
@@ -469,7 +475,9 @@ impl Changes {
 
     /// Marks these, so that no unmarked program runs beside them on the same core.
     fn keep_apart(&mut self, pids: &BTreeSet<u32>) -> Result<()> {
-        let new: Vec<u32> = pids.iter().copied().filter(|pid| mark_of(*pid) == Some(0)).collect();
+        let new: Vec<u32> =
+            pids.difference(&self.marked_already).copied().filter(|pid| mark_of(*pid) == Some(0)).collect();
+        self.marked_already.clone_from(pids);
         if new.is_empty() {
             return Ok(());
         }
@@ -503,12 +511,14 @@ impl Changes {
             self.placed = cores.fast_ids.clone();
             self.save()?;
         }
-        pids.iter().for_each(|pid| move_threads(*pid, &cores.all, &cores.fast));
+        pids.difference(&self.placed_already).for_each(|pid| move_threads(*pid, &cores.all, &cores.fast));
+        self.placed_already.clone_from(pids);
         Ok(())
     }
 
     /// Lets them use every core again.
     fn anywhere(&mut self, all: &libc::cpu_set_t) -> Result<()> {
+        self.placed_already.clear();
         if !self.placed.is_empty() {
             let from = cores::set(&self.placed);
             for pid in self.marked() {
@@ -523,15 +533,16 @@ impl Changes {
     /// Every process that carries the mark. It is passed on to all that a program starts,
     /// also to what has since been cut loose from it. Without marks, any could be one.
     fn marked(&self) -> Vec<u32> {
-        let all = processes().into_keys();
+        let all = Processes::now();
         match self.mark {
-            Some(mark) => all.filter(|pid| mark_of(*pid) == Some(mark)).collect(),
-            None => all.collect(),
+            Some(mark) => all.pids().filter(|pid| mark_of(*pid) == Some(mark)).collect(),
+            None => all.pids().collect(),
         }
     }
 
     fn mix_again(&mut self, all: &libc::cpu_set_t) -> Result<()> {
         self.anywhere(all)?;
+        self.marked_already.clear();
         if self.mark.is_some() {
             // This thread has no mark, so what it hands on is none.
             for pid in self.marked() {
@@ -726,9 +737,9 @@ struct Disk(HashMap<u32, u64>);
 
 impl Disk {
     /// Those that used the disk a lot since the last look, except these.
-    fn heavy(&mut self, all: &HashMap<u32, Process>, except: impl Fn(u32) -> bool) -> Vec<u32> {
+    fn heavy(&mut self, all: &Processes, except: impl Fn(u32) -> bool) -> Vec<u32> {
         let mut now = HashMap::new();
-        for &pid in all.keys() {
+        for pid in all.pids() {
             // Fails for other users' processes. What a child used counts for its parent once
             // it ends, so a script that starts many small programs is seen too.
             if let Ok(text) = fs::read_to_string(format!("/proc/{pid}/io")) {
@@ -817,20 +828,22 @@ fn watch(slice: &str, mut changes: Changes, history: &Path, put_away_after: Dura
 
     let left = (managed && !put_away_after.is_zero()).then(|| idle::start(root.clone(), put_away_after));
     let news = desktop.follow();
-    let mut sound = Sound { root: root.clone(), pids: BTreeSet::new(), asked: None };
+    let mut sound = Sound::new(root.clone());
+    let mut all = Processes::default();
+    let mut looks = 0u32;
     let (mut others, mut itself, mut disk) = (Busy::default(), Busy::default(), Busy::default());
     let (mut uses, mut worked) = (Disk::default(), disk_work());
     let mut apart = true; // Until the kernel says it cannot.
     let mut front = Front::default();
     let mut session = Session::default();
-    let (mut looked, mut before) = (Instant::now(), total_time()?);
+    let (mut looked, mut before) = (Instant::now(), total_time()?.0);
     loop {
         let tick = if others.now || itself.now || disk.now { LOOK } else { TICK };
         if let Some(now) = latest(&news, tick.saturating_sub(looked.elapsed()))? {
             // Most changes are only to a title. No window at all means a menu or an empty
             // screen, and says nothing about what is wanted next.
             if !now.is_empty() && now != front.window {
-                let last = std::mem::replace(&mut front, Front::new(&root, now));
+                let last = std::mem::replace(&mut front, Front::new(&root, now, &mut all));
                 if managed && !front.pids.is_empty() && front.units.is_empty() {
                     front.move_out(&root, slice);
                 }
@@ -852,14 +865,14 @@ fn watch(slice: &str, mut changes: Changes, history: &Path, put_away_after: Dura
                 if others.now {
                     separate(&mut changes, &front, &cores, true, &mut apart)?;
                 }
-                (looked, before, worked) = (Instant::now(), total_time()?, disk_work());
+                (looked, before, worked) = (Instant::now(), total_time()?.0, disk_work());
             }
         }
         let tick = if others.now || itself.now || disk.now { LOOK } else { TICK };
         if looked.elapsed() < tick {
             continue;
         }
-        let (now, seconds) = (total_time()?, looked.elapsed().as_secs_f64());
+        let ((now, started), seconds) = (total_time()?, looked.elapsed().as_secs_f64());
         let whole = seconds * ticks * cores.count as f64;
         let used = now.saturating_sub(before) as f64 / whole;
         // One can come and go at any time.
@@ -879,7 +892,15 @@ fn watch(slice: &str, mut changes: Changes, history: &Path, put_away_after: Dura
         // Looking at every process takes some work, so not while little is going on.
         let was = (others.now, itself.now);
         let look = used >= 0.10 || others.now || itself.now || disk.now || front.looks >= 20;
-        let all = if look { processes() } else { HashMap::new() };
+        if look {
+            all.look(started);
+            looks += 1;
+            if looks.is_multiple_of(10) {
+                // In case one has undone it by itself.
+                changes.marked_already.clear();
+                changes.placed_already.clear();
+            }
+        }
         let mine = if look {
             (front.look(&all) as f64 / whole).min(used)
         } else {
@@ -965,11 +986,13 @@ fn separate(changes: &mut Changes, front: &Front, cores: &Cores, few: bool, apar
     }
 }
 
-/// Processor time used by everything since startup, in ticks.
-fn total_time() -> Result<u64> {
+/// Processor time used by everything since startup, in ticks, and how many processes and
+/// threads were started.
+fn total_time() -> Result<(u64, Option<u64>)> {
     let stat = fs::read_to_string("/proc/stat").context("reading /proc/stat")?;
     let busy = stat.lines().next().and_then(|l| cores::busy_of(l.strip_prefix("cpu")?));
-    Ok(busy.context("unexpected contents in /proc/stat")?.0)
+    let started = stat.lines().find_map(|l| l.strip_prefix("processes ")?.parse().ok());
+    Ok((busy.context("unexpected contents in /proc/stat")?.0, started))
 }
 
 /// The program in use, with everything it started. A terminal's shells can be programs of
@@ -992,19 +1015,20 @@ struct Front {
 }
 
 impl Front {
-    fn new(root: &Path, window: Window) -> Front {
+    fn new(root: &Path, window: Window, all: &mut Processes) -> Front {
         // Stands in for every X11 program, and there is no telling which one is in use.
         let known = |pid: &u32| !name_of(*pid).to_lowercase().starts_with("xwayland");
         let pids = window.iter().copied().filter(known).collect();
         let mut front = Front { window, pids, ..Front::default() };
-        front.look(&processes());
+        all.look(None);
+        front.look(all);
         front.find_units(root);
         front
     }
 
     /// Finds the family again, and gives the processor time it used since the last look.
     /// What a child used counts for its parent once it ends, so nothing is lost.
-    fn look(&mut self, all: &HashMap<u32, Process>) -> u64 {
+    fn look(&mut self, all: &Processes) -> u64 {
         self.looks = 0;
         if self.pids.is_empty() {
             return 0;
@@ -1018,14 +1042,14 @@ impl Front {
                     .iter()
                     .flat_map(|group| members(group))
                     .filter(|pid| !self.family.contains(pid))
-                    .filter_map(|pid| Some((pid, all.get(&pid)?.time)))
+                    .filter_map(|pid| Some((pid, all.time(pid)?)))
                     .collect()
             }
         };
         let used = |(pid, now): (&u32, &u64)| now.saturating_sub(*self.beside.get(pid).unwrap_or(now));
         self.crowded = beside.iter().map(used).sum::<u64>() >= BUSY_TICKS;
         self.beside = beside;
-        let time: u64 = self.family.iter().filter_map(|pid| all.get(pid)).map(|p| p.time).sum();
+        let time: u64 = self.family.iter().filter_map(|pid| all.time(*pid)).sum();
         time.saturating_sub(std::mem::replace(&mut self.time, time))
     }
 
@@ -1033,7 +1057,7 @@ impl Front {
     fn move_out(&mut self, root: &Path, slice: &str) {
         for pid in self.pids.clone() {
             let group = group_of(pid);
-            let pids = same_group(&processes(), pid);
+            let pids = same_group(&Processes::now(), pid);
             // A service ends when its main process leaves.
             let main = group.as_deref().and_then(|g| g.file_name()?.to_str()).filter(|unit| unit.ends_with(".service"));
             let main = main.and_then(|unit| systemctl(&["show", "--property=MainPID", "--value", "--", unit]).ok());
@@ -1061,7 +1085,7 @@ impl Front {
 }
 
 /// A process and everything it started that is still in the same control group.
-fn same_group(all: &HashMap<u32, Process>, pid: u32) -> Vec<u32> {
+fn same_group(all: &Processes, pid: u32) -> Vec<u32> {
     let group = group_of(pid);
     let with_it = family(all, &[pid]).into_iter().filter(|p| *p != pid && group_of(*p) == group);
     std::iter::once(pid).chain(with_it).collect()
@@ -1090,7 +1114,7 @@ struct Session {
 }
 
 impl Session {
-    fn move_busy(&mut self, front: &Front, slice: &str, all: &HashMap<u32, Process>) {
+    fn move_busy(&mut self, front: &Front, slice: &str, all: &Processes) {
         let above: BTreeSet<u32> = front.pids.iter().flat_map(|pid| ancestors(all, *pid)).collect();
         let is_session = |group: &PathBuf| {
             let name = group.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -1102,7 +1126,7 @@ impl Session {
         }
         let Some(session) = &self.group else { return };
         let inside: HashMap<u32, u64> =
-            members(session).into_iter().filter_map(|pid| Some((pid, all.get(&pid)?.time))).collect();
+            members(session).into_iter().filter_map(|pid| Some((pid, all.time(pid)?))).collect();
         let busy = |(pid, now): (&u32, &u64)| {
             self.before.get(pid).is_some_and(|before| now.saturating_sub(*before) >= BUSY_TICKS).then_some(*pid)
         };
@@ -1125,11 +1149,11 @@ impl Session {
     }
 }
 
-fn ancestors(all: &HashMap<u32, Process>, pid: u32) -> Vec<u32> {
+fn ancestors(all: &Processes, pid: u32) -> Vec<u32> {
     let mut above = vec![];
     let mut at = pid;
-    while let Some(process) = all.get(&at).filter(|p| p.parent > 1 && !above.contains(&p.parent)) {
-        at = process.parent;
+    while let Some(parent) = all.parents.get(&at).copied().filter(|p| *p > 1 && !above.contains(p)) {
+        at = parent;
         above.push(at);
     }
     above
@@ -1137,41 +1161,99 @@ fn ancestors(all: &HashMap<u32, Process>, pid: u32) -> Vec<u32> {
 
 /// The whole program a process is part of: the furthest up in the session that did not also
 /// start the program in use, as the desktop did.
-fn top_of(all: &HashMap<u32, Process>, pid: u32, inside: &HashMap<u32, u64>, above: &BTreeSet<u32>) -> u32 {
+fn top_of(all: &Processes, pid: u32, inside: &HashMap<u32, u64>, above: &BTreeSet<u32>) -> u32 {
     let up = ancestors(all, pid);
     up.into_iter().take_while(|p| inside.contains_key(p) && !above.contains(p)).last().unwrap_or(pid)
 }
 
-pub struct Process {
-    pub parent: u32,
-    /// Used by it and by the children it has seen end, in ticks.
+/// The programs that are running, without the kernel's own threads, and what started each.
+/// Going through all of them is most of what watching costs, so what is known is kept.
+#[derive(Default)]
+pub struct Processes {
+    parents: HashMap<u32, u32>,
+    /// The kernel's own threads, which are more than half on many machines.
+    kernel: HashSet<u32>,
+    /// How many had been started by the last look.
+    started: Option<u64>,
+}
+
+impl Processes {
+    pub fn now() -> Processes {
+        let mut all = Processes::default();
+        all.look(None);
+        all
+    }
+
+    /// Finds what is new. `started` is the kernel's count of all that were ever started, and
+    /// while that is the same there can be nothing. Some may have ended then.
+    fn look(&mut self, started: Option<u64>) {
+        if started.is_some() && started == self.started {
+            return;
+        }
+        self.started = started;
+        let there: HashSet<u32> = fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .collect();
+        self.kernel.retain(|pid| there.contains(pid));
+        self.parents.retain(|pid, _| there.contains(pid));
+        // One whose parent has ended was given another.
+        let known: HashSet<u32> = self.parents.keys().copied().collect();
+        self.parents.retain(|_, parent| *parent == 0 || known.contains(parent));
+        for pid in there {
+            if self.kernel.contains(&pid) || self.parents.contains_key(&pid) {
+                continue;
+            }
+            match Stat::of(pid) {
+                Some(stat) if stat.kernel => drop(self.kernel.insert(pid)),
+                Some(stat) => drop(self.parents.insert(pid, stat.parent)),
+                None => {}
+            }
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.parents.iter().map(|(pid, parent)| (*pid, *parent))
+    }
+
+    fn pids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.parents.keys().copied()
+    }
+
+    /// Processor time used by one, and by the children it has seen end, in ticks.
+    fn time(&self, pid: u32) -> Option<u64> {
+        self.parents.get(&pid)?;
+        Some(Stat::of(pid)?.time)
+    }
+}
+
+struct Stat {
+    parent: u32,
+    kernel: bool,
     time: u64,
 }
 
-pub fn processes() -> HashMap<u32, Process> {
-    let mut all = HashMap::new();
-    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else { continue };
-        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else { continue };
+impl Stat {
+    fn of(pid: u32) -> Option<Stat> {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // The name comes in brackets and may hold anything, so count from its end.
-        let Some((_, rest)) = stat.rsplit_once(')') else { continue };
+        let (_, rest) = stat.rsplit_once(')')?;
         let words: Vec<&str> = rest.split_whitespace().collect();
-        let Some(parent) = words.get(1).and_then(|p| p.parse().ok()) else { continue };
-        // The kernel's own threads.
-        if words.get(6).and_then(|flags| flags.parse::<u32>().ok()).is_some_and(|flags| flags & 0x0020_0000 != 0) {
-            continue;
-        }
-        let time = words.iter().skip(11).take(4).filter_map(|t| t.parse::<u64>().ok()).sum();
-        all.insert(pid, Process { parent, time });
+        Some(Stat {
+            parent: words.get(1)?.parse().ok()?,
+            kernel: words.get(6)?.parse::<u32>().ok()? & 0x0020_0000 != 0,
+            time: words.iter().skip(11).take(4).filter_map(|t| t.parse::<u64>().ok()).sum(),
+        })
     }
-    all
 }
 
 /// These and everything they started that is still running.
-fn family(all: &HashMap<u32, Process>, of: &[u32]) -> BTreeSet<u32> {
+fn family(all: &Processes, of: &[u32]) -> BTreeSet<u32> {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (child, process) in all {
-        children.entry(process.parent).or_default().push(*child);
+    for (child, parent) in all.iter() {
+        children.entry(parent).or_default().push(child);
     }
     let (mut todo, mut found) = (of.to_vec(), BTreeSet::new());
     while let Some(pid) = todo.pop() {
@@ -1193,38 +1275,114 @@ fn program_of(root: &Path, pid: u32) -> Option<String> {
 struct Sound {
     root: PathBuf,
     pids: BTreeSet<u32>,
+    /// Kept up to date by a thread of its own.
+    now: Arc<Mutex<BTreeSet<u32>>>,
+    pipewire: Option<Child>,
     asked: Option<Instant>,
 }
 
 impl Sound {
-    /// Asks PipeWire, though not every time: it takes some work to answer.
+    fn new(root: PathBuf) -> Sound {
+        Sound { root, pids: BTreeSet::new(), now: Arc::default(), pipewire: None, asked: None }
+    }
+
     fn programs(&mut self) -> BTreeSet<String> {
-        if self.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(4)) {
-            self.asked = Some(Instant::now());
-            let out = Command::new("pw-dump").stderr(Stdio::null()).output();
-            let all: Vec<Value> =
-                out.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
-            self.pids = sound_processes(&all);
+        if self.pipewire.as_mut().is_none_or(|p| !matches!(p.try_wait(), Ok(None))) {
+            // It may not be there at all, so not every time.
+            if self.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                self.asked = Some(Instant::now());
+                self.pipewire = self.listen();
+            }
         }
+        self.pids = self.now.lock().expect("nothing panics with it").clone();
         self.pids.iter().filter_map(|pid| program_of(&self.root, *pid)).collect()
+    }
+
+    /// Has PipeWire tell of every change. Asking for it all again takes far more work.
+    fn listen(&self) -> Option<Child> {
+        let mut command = Command::new("pw-dump");
+        command.arg("--monitor").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // SAFETY: only has the kernel end it when this ends, however that comes about.
+        unsafe {
+            command.pre_exec(|| match libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            })
+        };
+        let mut child = command.spawn().ok()?;
+        let said = BufReader::new(child.stdout.take()?);
+        let now = self.now.clone();
+        let (first, begun) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut all = HashMap::new();
+            for things in serde_json::Deserializer::from_reader(said).into_iter::<Vec<Thing>>() {
+                let Ok(things) = things else { break };
+                heard(&mut all, things);
+                *now.lock().expect("nothing panics with it") = sound_processes(&all);
+                let _ = first.send(());
+            }
+            now.lock().expect("nothing panics with it").clear();
+        });
+        // The first time it tells of everything there is.
+        let _ = begun.recv_timeout(Duration::from_millis(500));
+        Some(child)
     }
 }
 
-fn sound_processes(all: &[Value]) -> BTreeSet<u32> {
-    let pid_of = |thing: &Value| {
-        thing["info"]["props"]["application.process.id"].as_u64().and_then(|p| u32::try_from(p).ok())
-    };
-    all.iter()
-        .filter(|node| {
-            let class = node["info"]["props"]["media.class"].as_str().unwrap_or("");
-            class.starts_with("Stream/") && class.ends_with("/Audio") && node["info"]["state"] == "running"
+impl Drop for Sound {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.pipewire {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Something PipeWire knows, with only what matters here.
+#[derive(Deserialize)]
+struct Thing {
+    id: u64,
+    /// None once it is gone.
+    info: Option<Info>,
+}
+
+#[derive(Deserialize)]
+struct Info {
+    state: Option<String>,
+    props: Option<Props>,
+}
+
+#[derive(Default, Deserialize)]
+struct Props {
+    #[serde(rename = "media.class")]
+    class: Option<Value>,
+    #[serde(rename = "application.process.id")]
+    pid: Option<Value>,
+    #[serde(rename = "client.id")]
+    client: Option<Value>,
+}
+
+fn heard(all: &mut HashMap<u64, Info>, things: Vec<Thing>) {
+    for thing in things {
+        match thing.info {
+            Some(info) => drop(all.insert(thing.id, info)),
+            None => drop(all.remove(&thing.id)),
+        }
+    }
+}
+
+fn sound_processes(all: &HashMap<u64, Info>) -> BTreeSet<u32> {
+    let pid_of = |props: &Props| props.pid.as_ref()?.as_u64().and_then(|p| u32::try_from(p).ok());
+    all.values()
+        .filter(|node| node.state.as_deref() == Some("running"))
+        .filter_map(|node| node.props.as_ref())
+        .filter(|props| {
+            let class = props.class.as_ref().and_then(Value::as_str).unwrap_or("");
+            class.starts_with("Stream/") && class.ends_with("/Audio")
         })
-        .filter_map(|node| {
+        .filter_map(|props| {
             // Some name their process themselves, others only through their connection.
-            pid_of(node).or_else(|| {
-                let client = &node["info"]["props"]["client.id"];
-                all.iter().find(|c| !client.is_null() && c["id"] == *client).and_then(pid_of)
-            })
+            pid_of(props).or_else(|| pid_of(all.get(&props.client.as_ref()?.as_u64()?)?.props.as_ref()?))
         })
         .collect()
 }
@@ -1266,18 +1424,38 @@ mod tests {
 
     #[test]
     fn a_family_is_all_that_came_from_it() {
-        let all = [(1, 0), (5, 1), (6, 5), (7, 6), (8, 1)]
-            .map(|(pid, parent)| (pid, Process { parent, time: 0 }))
-            .into();
+        let all = Processes { parents: [(1, 0), (5, 1), (6, 5), (7, 6), (8, 1)].into(), ..Default::default() };
         assert_eq!(family(&all, &[5]), BTreeSet::from([5, 6, 7]));
         assert_eq!(family(&all, &[99]), BTreeSet::from([99]));
+    }
+
+    #[test]
+    fn processes_come_and_go() {
+        let me = std::process::id();
+        let mut all = Processes::now();
+        assert!(all.time(me).is_some());
+        assert!(!all.pids().any(|pid| pid == 2), "the kernel's own are left out");
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        all.look(None);
+        assert_eq!(all.parents.get(&child.id()), Some(&me));
+        // Whatever was wrong about where it came from is put right once that is gone.
+        all.parents.insert(child.id(), u32::MAX);
+        all.look(None);
+        assert_eq!(all.parents.get(&child.id()), Some(&me));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        all.look(Some(1));
+        assert!(all.time(child.id()).is_none());
+        all.parents.clear();
+        all.look(Some(1));
+        assert_eq!(all.pids().count(), 0, "nothing was started, so there is nothing to look for");
     }
 
     #[test]
     fn a_program_ends_where_the_desktop_begins() {
         // 10 is the desktop, 20 a terminal with a shell and a build, 30 the program in use.
         let parents = [(10, 1), (20, 10), (21, 20), (22, 21), (30, 10), (40, 1)];
-        let all: HashMap<u32, Process> = parents.map(|(pid, parent)| (pid, Process { parent, time: 0 })).into();
+        let all = Processes { parents: parents.into(), ..Default::default() };
         let mut inside: HashMap<u32, u64> = parents.map(|(pid, _)| (pid, 0)).into();
         let above: BTreeSet<u32> = ancestors(&all, 30).into_iter().collect();
         assert_eq!(above, BTreeSet::from([10]));
@@ -1322,7 +1500,8 @@ mod tests {
 
     #[test]
     fn finds_who_makes_sound() {
-        let all: Vec<Value> = serde_json::from_str(
+        let mut all = HashMap::new();
+        let said = serde_json::from_str(
             r#"[
             {"id": 7, "info": {"props": {"application.process.id": 70}}},
             {"id": 8, "info": {"props": {"application.process.id": 80}}},
@@ -1333,7 +1512,14 @@ mod tests {
             {"id": 5, "info": null}]"#,
         )
         .unwrap();
+        heard(&mut all, said);
         assert_eq!(sound_processes(&all), BTreeSet::from([70, 90]));
+        // Then one stops, one begins, and one is gone.
+        let change = r#"[{"id": 1, "info": {"state": "idle", "props": {"media.class": "Stream/Output/Audio", "client.id": 7}}},
+            {"id": 2, "info": {"state": "running", "props": {"media.class": "Stream/Output/Audio", "client.id": 8}}},
+            {"id": 3, "info": null}]"#;
+        heard(&mut all, serde_json::from_str(change).unwrap());
+        assert_eq!(sound_processes(&all), BTreeSet::from([80]));
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //!
 //! Taskbars are only told a program's name, so there its processes are looked up by that.
 
-use crate::focus::processes;
+use crate::focus::Processes;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
@@ -473,7 +473,7 @@ fn processes_of(app: &str) -> Window {
     }
     // SAFETY: this cannot fail and touches no memory of ours.
     let me = unsafe { libc::getuid() };
-    let all = processes();
+    let all: HashMap<u32, u32> = Processes::now().iter().collect();
     let mine = || all.keys().copied().filter(|p| fs::metadata(format!("/proc/{p}")).is_ok_and(|m| m.uid() == me));
 
     let in_unit = |pid: &u32| {
@@ -494,7 +494,7 @@ fn processes_of(app: &str) -> Window {
     if found.is_empty() {
         found = mine().filter(called).collect();
     }
-    let started_by_one = |pid: &u32| all.get(pid).is_some_and(|p| found.contains(&p.parent));
+    let started_by_one = |pid: &u32| all.get(pid).is_some_and(|parent| found.contains(parent));
     found.iter().copied().filter(|pid| !started_by_one(pid)).collect()
 }
 

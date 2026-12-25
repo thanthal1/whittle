@@ -19,7 +19,7 @@ Each stage has a question that decides whether the next one is worth building.
 | 2 | Benchmarks | Can it detect a known change, such as zram on or off? | Yes for large changes. Small ones need a quiet machine |
 | 3 | Memory and disk tuning, with undo | Does it clearly help a 4 GB machine over its distribution's defaults? | `tune` suggests. A first look says yes, against swap on a disk. Applying and undoing are next |
 | 4 | Block modules for security | Is a wrongly blocked module easy to find and allow? | Built as `harden`, off unless configured. Not lived with yet |
-| 5 | Choose a `sched_ext` scheduler | Does any beat the default on this machine? | All do in a virtual machine, but only `scx_flash` with a share beats `focus`. Not tried on a real one |
+| 5 | Choose a `sched_ext` scheduler | Does any beat the default on this machine? | In a virtual machine four of five do, but only `scx_flash` with a share beats `focus`. Not tried on a real one |
 | 6 | Kernel built from the machine's own AutoFDO profile | Does a manual trial gain at least 3% on real work? | |
 
 If stage 3 fails its question, whittle is a hardening tool and should say so.
@@ -434,7 +434,8 @@ on battery, desktop in use:
 - `scx_flash` with the share never drew a late frame, though a typical one took 11 ms and not 6.
   That is worth trying on a real machine. Until then whittle does not suggest it: this is one
   kind of work, and loading a scheduler takes root and changes how everything runs.
-- The job took within a tenth of the same time everywhere.
+- The job took 6.3 to 6.6 s with the kernel alone, 6.5 to 6.8 with `focus`, 6.5 to 6.7 with
+  `scx_flash` and the share, and 6.0 to 7.3 over all.
 
 ## Battery
 

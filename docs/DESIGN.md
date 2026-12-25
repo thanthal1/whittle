@@ -287,7 +287,32 @@ As a finished program, which has to notice the job first:
   count fewer cores.
 - Marks and places are inherited, also by what a program cuts loose. The mark is how all of
   them are found again when it ends.
-- It takes about 0.3% of one core.
+
+### What watching costs
+
+`tests/focus-cost.sh`, with all that it starts counted, on 2026-12-25 with 400 processes of
+which 237 were the kernel's own. Two rounds each, share of one core:
+
+| | Calm | Every core busy |
+|---|---|---|
+| Before | 0.36, 0.33% | 3.18, 3.35% |
+| Now | 1.22, 0.22% | **0.23, 0.29%** |
+
+These notes used to say 0.3%, which left out the programs it starts and the time under load.
+In a second under load, 11 ms went to reading every process, 6 to going through all that
+PipeWire has, 1.3 to threads that were placed already, and as much again to `pw-dump` itself.
+
+- The processes are remembered. While the kernel's count of those ever started stands still,
+  there is nothing new to find. Times are read only for the program in use, what shares its
+  unit, and a login session with programs in it.
+- `pw-dump --monitor` tells of each change once, and sleeps in between. It starts when others
+  first keep the processor busy, and ends with whittle.
+- What a placed or marked program starts is placed and marked from the beginning, so each
+  process is seen to once, and again every tenth second in case it undid that.
+- While a disk is busy it still reads what every process has read and written. That part was
+  not measured.
+- The 1.22% did not come back: five later readings, calm, gave 0.19 to 0.31%. Late frames were as before:
+  87.5% without it, 1.6% with it.
 
 ### The disk and memory
 

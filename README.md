@@ -1,6 +1,23 @@
 # whittle
 
-whittle learns how a Linux machine uses its kernel, then fits the kernel to it.
+whittle learns how a Linux machine uses its kernel, then fits the kernel to it. It keeps the
+program you are using smooth while others work, suggests settings that suit the machine, and
+can refuse kernel modules it never needed. Every claim comes with the test behind it, and with
+what it costs.
+
+What to expect, against the same system without it:
+
+| When | Without | With whittle | |
+|---|---|---|---|
+| Every core is busy: frames that come late | 88% | **2%** | laptop |
+| A program needs more memory than there is: slow waits in another | 1.2 to 3.1 s | **0.02 s** | virtual machine, 1 GB, after a [one-time setup](#keep-the-program-in-use-smooth) with root |
+| Memory is full: opening a program | 0.96 s | **0.38 s** | virtual machine, 1 GB |
+| A large copy to a slow disk: saving a small file | 3.0 to 3.5 s | **0.5 s** | virtual machine, 2 GB |
+| Little is going on | | the same | |
+
+It helps when a machine is short of something, so mostly older and cheaper ones. The programs in
+these tests are stand-ins, over two to six rounds each. Background work takes 3 to 7% longer
+meanwhile, and whittle itself about 0.25% of one core.
 
 **This is an early version. It records, advises and measures, and changes nothing until you
 ask it to:** with `whittle focus` or `whittle quiet`, which undo themselves, or with
@@ -9,8 +26,12 @@ ask it to:** with `whittle focus` or `whittle quiet`, which undo themselves, or 
 
 ## Try it
 
+You need Linux, git and a recent [Rust](https://rustup.rs). It was built with 1.100.
+
 ```bash
-cargo install --path . --root ~/.local
+git clone https://github.com/thanthal1/whittle
+cd whittle
+cargo install --locked --path . --root ~/.local
 whittle record
 whittle plan
 ```
@@ -134,6 +155,8 @@ Then restart. To take it back, delete those three files.
   watching. Programs playing or recording sound get the same share.
 - **Undone** when it stops for any reason, even if it is killed. Only protecting memory needs
   root, and only once.
+- **What it costs:** 0.2 to 0.3% of one core and about 6 MB of memory, and 8 more for
+  PipeWire's `pw-dump` once others have been busy. `tests/focus-cost.sh` measures it on your machine.
 
 ### On which desktops
 

@@ -1,5 +1,5 @@
 //! whittle learns how a machine uses its kernel, then fits the kernel to it.
-//! This is the first stage: it records and advises, and changes nothing.
+//! It records and advises, and changes nothing unless told to with `quiet` or `focus`.
 
 /// Print a line, and stop quietly if the reader has gone, as with `| head`.
 macro_rules! say {
@@ -11,6 +11,7 @@ macro_rules! say {
 mod bench;
 mod catalog;
 mod config;
+mod focus;
 mod history;
 mod plan;
 mod quiet;
@@ -28,7 +29,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(version, about = "Learns how this machine uses its kernel, then fits the kernel to it.\n\nThis version records and advises. It never changes the system.")]
+#[command(version, about = "Learns how this machine uses its kernel, then fits the kernel to it.\n\nIt records and advises, and changes nothing unless told to with quiet or focus.")]
 struct Cli {
     /// Where to keep what was learned [default: ~/.local/state/whittle]
     #[arg(long, global = true, value_name = "DIR")]
@@ -86,6 +87,14 @@ enum Command {
     /// machines, and holds the CPU at a steady speed. Everything carries on where it was
     /// when the command ends. Network connections may drop meanwhile.
     Quiet(quiet::Quiet),
+    /// Keep the program you are using smooth while others work
+    ///
+    /// When a program you aren't using takes a quarter of the processor or more, it gets
+    /// only what the rest leave and stays off the fastest cores, until you switch to it. Programs with sound are left alone.
+    Focus {
+        #[command(subcommand)]
+        command: focus::Focus,
+    },
     #[command(hide = true)]
     QuietInside {
         console: u16,
@@ -108,6 +117,7 @@ fn main() {
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Quiet(options) => return quiet::run(options),
+        Command::Focus { command } => return focus::run(command, cli.state.as_deref()),
         Command::QuietInside { console, shell, command } => {
             std::process::exit(quiet::inside(console, shell, &command)?)
         }

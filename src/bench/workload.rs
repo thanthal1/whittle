@@ -4,6 +4,7 @@
 use anyhow::{ensure, Context, Result};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
@@ -279,6 +280,36 @@ fn work_when_busy() -> Result<f64> {
         done.store(true, Ordering::Relaxed);
         result
     })
+}
+
+pub const FRAME: Duration = Duration::from_micros(16_667);
+
+/// Times each frame from when it was due to when it was done.
+pub fn frames(running: impl Fn() -> bool) -> Vec<f64> {
+    let (mut due, mut took) = (Instant::now(), Vec::new());
+    while running() {
+        due = (due + FRAME).max(Instant::now());
+        std::thread::sleep(due - Instant::now());
+        std::hint::black_box(draw());
+        took.push(due.elapsed().as_secs_f64());
+    }
+    took
+}
+
+/// Sorting, text and lookups, as laying out a page takes. A loop of plain arithmetic would
+/// not do: slow cores can be as quick at that as fast ones, and at other things half as
+/// quick. Takes under half of a frame on a fast core of a 2022 laptop.
+fn draw() -> usize {
+    let mut random = Random(6);
+    let mut items: Vec<(u64, String)> = (0..12_000)
+        .map(|n| {
+            let key = random.next() >> 40;
+            (key, format!("item {n} at {key}"))
+        })
+        .collect();
+    items.sort_unstable();
+    let places: HashMap<&str, u64> = items.iter().map(|(key, text)| (text.as_str(), *key)).collect();
+    items.iter().filter(|(key, text)| places.get(text.as_str()) == Some(key) && text.contains("77")).count()
 }
 
 fn start_programs() -> Result<f64> {

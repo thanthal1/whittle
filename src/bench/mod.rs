@@ -58,6 +58,9 @@ pub enum Bench {
     /// Run one job and print its number
     #[command(hide = true)]
     Worker { workload: Workload, #[arg(long, default_value_t = BOX)] memory: usize },
+    /// Act like a program drawing 60 frames a second, for as long as another one runs
+    #[command(hide = true)]
+    Frames { beside: u32 },
 }
 
 #[derive(Args)]
@@ -116,6 +119,15 @@ pub fn run(command: Bench, state: &Path) -> Result<()> {
     match command {
         Bench::Worker { workload, memory } => {
             say!("{:e}", workload.run(state, memory)?);
+            Ok(())
+        }
+        Bench::Frames { beside } => {
+            let mut took = workload::frames(|| Path::new("/proc").join(beside.to_string()).exists());
+            ensure!(!took.is_empty(), "process {beside} is not running");
+            took.sort_by(f64::total_cmp);
+            let late = took.iter().filter(|t| **t > workload::FRAME.as_secs_f64()).count();
+            let at = |percent| took[(took.len() - 1) * percent / 100] * 1e3;
+            say!("{:.1} {:.1} {:.1}", at(50), at(95), late as f64 * 100.0 / took.len() as f64);
             Ok(())
         }
         Bench::Check { options } => {

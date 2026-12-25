@@ -2,8 +2,8 @@
 
 whittle learns how a Linux machine uses its kernel, then fits the kernel to it.
 
-**This is an early version. It records, advises and measures, and makes no changes of
-its own.** Memory tuning and blocking unused modules are planned in
+**This is an early version. It records, advises and measures, and changes nothing unless
+you turn on `whittle focus` or run `whittle quiet`, which both undo themselves.** Memory tuning and blocking unused modules are planned in
 [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Try it
@@ -27,6 +27,7 @@ sent anywhere.
 | `whittle plan` | Shows which modules could be blocked. `--list` names them, `--json` gives every reason |
 | `whittle why <module>` | Explains one module. Also takes an alias or a hardware ID |
 | `whittle tune` | Suggests memory and swap settings to try, and why. Changes nothing |
+| `whittle focus on` | Keeps the program you are using smooth while others work. See below |
 | `whittle backtest` | Replays the past: what would blocking have broken, had it started after a week? |
 
 ## Record on a schedule
@@ -40,6 +41,44 @@ systemctl --user enable --now whittle-record.timer
 ```
 
 A module that is loaded and unloaded again between two samples is missed.
+
+## Keep the program in use smooth
+
+```bash
+whittle focus on        # until you log out
+whittle focus status    # what is held back right now
+whittle focus off
+```
+
+When a program you aren't using takes a quarter of the processor or more for two seconds,
+whittle holds it back: it gets what the others leave, and stays off one or two of the
+fastest cores. Switch to it and it is let go at once.
+
+On a 12-core laptop in power-saver mode, a window drawing 60 frames a second beside a job
+that kept every core busy (`tests/focus-speed.sh`, middle of three rounds each):
+
+| | Off | On |
+|---|---|---|
+| Frames that came too late | 92% | 13%, mostly before it reacts |
+| Typical frame | 26 ms | 9 ms |
+| Time the job took | 10.7 s | 12.2 s |
+
+Beside a lighter compile there was nothing to gain: 3% came late either way, and the
+compile took 5% longer.
+
+- **Left alone:** the program in use and everything it started, such as a build in the
+  terminal you are watching, and anything playing or recording sound.
+- **Undone** when it stops for any reason, even if it is killed. It needs no root.
+- **Only on the niri desktop so far.** It has to know which window is in use.
+- **Only your own programs.** System services, such as Docker containers, are not held back.
+
+To have it on whenever you log in:
+
+```bash
+install -Dm644 -t ~/.config/systemd/user systemd/whittle-focus.service
+systemctl --user daemon-reload
+systemctl --user enable --now whittle-focus
+```
 
 ## Measure a change
 

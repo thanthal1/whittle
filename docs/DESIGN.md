@@ -165,6 +165,45 @@ First look on 2026-12-24, **one round, desktop in use, so not proof**:
 Known limits: the pages are made up, the graphics are drawn by the processor, there is no
 systemd in the machine, and the processor is faster than a cheap one.
 
+## Background work: `focus`
+
+Not one of the stages above, since it adjusts while you work and there is nothing to learn
+first. The question was whether it clearly beats leaving the kernel to it.
+
+Measured on 2026-12-24 on an i7-1260P (four fast cores of two threads, eight slow ones) in
+power-saver mode, drawing 60 frames a second beside 16 compressors, two runs each:
+
+| Background work is | Typical frame | Late frames | Processor time it got |
+|---|---|---|---|
+| left alone | 24 to 32 ms | 96 to 100% | 100% |
+| given an equal share | 18 to 27 ms | 88 to 100% | 97% |
+| marked idle | 17 to 24 ms | 76 to 100% | 95% |
+| idle, and the program in use on fast cores | 17 to 19 ms | 45 to 96% | 95% |
+| idle, and off one fast core | 9 to 10 ms | 0% | 94% |
+| idle, and off two fast cores | 9 ms | 0% | 79 to 82% |
+| idle, and on slow cores only | 8 ms | 0% | 53% |
+
+Beside only six compressors, one free core still left 14 to 16% late and two left 0 to 4%.
+
+- **The first measurement misled.** Beside empty loops, marking them idle was enough. Real
+  work also slows the other thread of its core. A frame made of plain multiplication was
+  2.4 times slower on a slow core, and one made of shifts no slower at all, so the test now
+  draws with sorting, text and lookups.
+- systemd sets the share. Its user session may not use the `cpuset` controller, so threads
+  are moved one by one. New ones inherit their place.
+- `focus` and `undo` recognise what they moved by its exact set of cores.
+
+Known limits:
+
+- It takes two seconds to react.
+- The work held back stays off those cores even while you only read.
+- A program started inside one that is held back may count fewer cores.
+- Two windows side by side: only the one with the focus counts as in use.
+- Measured on one laptop, with a made-up window. No game or browser yet.
+- Disk and memory are not limited, only the processor.
+
+`tests/focus.sh` checks it with real units and a stand-in for the desktop.
+
 ## Stage 4: blocking
 
 For each module to block, write a modprobe rule:

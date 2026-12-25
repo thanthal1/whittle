@@ -1,0 +1,11 @@
+[Unit]
+Description=Keep the program in use smooth while others work
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/whittle focus watch
+ExecStopPost=%h/.local/bin/whittle focus undo
+
+[Install]
+WantedBy=graphical-session.target

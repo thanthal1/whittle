@@ -132,12 +132,22 @@ fn suggests_from_what_the_machine_says() {
         found["suggestions"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
     assert_eq!(
         ids,
-        ["zswap", "zram-size", "swappiness", "zram-lz4", "dirty-bytes", "thrash-guard"]
+        ["zswap", "zram-size", "swappiness", "zram-lz4", "slow-disks", "thrash-guard"]
     );
     assert_eq!(found["machine"]["swaps"][0]["zram"]["ratio"], 3.0);
     let text = m.run(&["tune"]);
     assert!(text.contains("compressed with zstd, 3.0 times smaller"), "{text}");
     assert!(text.contains("sudo sysctl vm.swappiness=150"), "{text}");
+
+    // Now an SSD that nothing trims, and a rule for slow disks that is there already.
+    m.write("sys/devices/sda/queue/rotational", "0\n");
+    m.write("sys/devices/sda/queue/discard_max_bytes", "2147450880\n");
+    m.write("run/systemd/system/any", "");
+    m.write("etc/udev/rules.d/90-whittle-slow-disks.rules", "ATTR{bdi/max_bytes}=\"33554432\"\n");
+    let text = m.run(&["tune"]);
+    assert!(text.contains("enable --now fstrim.timer") && !text.contains("USB sticks"), "{text}");
+    m.write("proc/mounts", "/dev/sda2 / btrfs rw,discard=async 0 0\n");
+    assert!(!m.run(&["tune"]).contains("fstrim"), "the filesystem does it itself");
 }
 
 #[test]

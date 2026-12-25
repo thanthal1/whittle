@@ -1,0 +1,11 @@
+# Lets less unwritten data pile up for slow disks. Without this, saving a file can wait seconds
+# behind a large copy, and a copy to a stick looks done long before it is.
+# Measured in tests/vm/copy.sh. Does nothing on kernels before 6.2.
+
+# Hard disks
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd*", ATTR{queue/rotational}=="1", ATTR{bdi/strict_limit}="1", ATTR{bdi/max_bytes}="33554432"
+# SD cards and eMMC
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="mmcblk[0-9]*", ATTR{bdi/strict_limit}="1", ATTR{bdi/max_bytes}="33554432"
+# Whatever is on USB, or can be taken out. Last, as these can match the above as well.
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", ENV{ID_BUS}=="usb", ATTR{bdi/strict_limit}="1", ATTR{bdi/max_bytes}="16777216"
+ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd*", ATTR{removable}=="1", ATTR{bdi/strict_limit}="1", ATTR{bdi/max_bytes}="16777216"

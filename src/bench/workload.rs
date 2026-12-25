@@ -335,6 +335,22 @@ pub fn be_idle(memory: usize, wake: &Path) -> Result<f64> {
     Ok(start.elapsed().as_secs_f64())
 }
 
+/// Saves a small file over and over, as an editor does, and gives how long each took.
+pub fn saves(dir: &Path, end: &Path) -> Result<Vec<f64>> {
+    let small = dir.join("bench-save");
+    let mut took = vec![];
+    while !end.exists() {
+        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        let mut file = File::create(&small)?;
+        file.write_all(&[7; PAGE])?;
+        file.sync_all()?;
+        took.push(start.elapsed().as_secs_f64());
+    }
+    let _ = fs::remove_file(small);
+    Ok(took)
+}
+
 /// Act like a program being opened: fill its memory, reading a part of a file now and then.
 pub fn be_opened(memory: usize, file: &Path) -> Result<f64> {
     let start = Instant::now();

@@ -19,29 +19,13 @@ modules=/usr/lib/modules/$(uname -r)
 lab=$PWD/target/lab/idle-vm
 : "${lab:?}"
 rm -rf "$lab"
-mkdir -p "$lab"/root/{bin,proc,sys,dev,tmp,modules,data} "$lab/files"
+mkdir -p "$lab/files"
 cargo build --release --quiet
-tools=(target/release/whittle)
-for name in sh mount insmod mkswap swapon cat sleep rm rmdir sync mkdir; do
-    tools+=("$(PATH=/usr/bin:/usr/sbin:/bin:/sbin command -v $name)")
-done
-for tool in "${tools[@]}"; do cp -L "$tool" "$lab/root/bin/$(basename "$tool")"; done
-ldd "${tools[@]}" | grep -o '/[^ ]*\.so[^ ]*' | sort -u |
-    while read -r lib; do install -D "$lib" "$lab/root$lib"; done
-line=$(grep '/zram\.ko' "$modules/modules.dep")
-order=0
-for module in $(echo "${line#*:}" | tr ' ' '\n' | tac) "${line%%:*}"; do
-    order=$((order + 1))
-    out=$lab/root/modules/$order.ko
-    case $module in
-        *.zst) zstd -dqo "$out" "$modules/$module" ;;
-        *.xz) xz -dc "$modules/$module" >"$out" ;;
-        *) cp "$modules/$module" "$out" ;;
-    esac
-done
+. tests/vm/small.sh
+fill_root sh mount insmod mkswap swapon cat sleep rm rmdir sync mkdir
 install -m755 tests/vm/idle/init "$lab/root/init"
 echo "rounds=$rounds setups=\"${SETUPS:-plain early}\"" >"$lab/root/settings"
-(cd "$lab/root" && find . | cpio --quiet -o -H newc) >"$lab/initramfs"
+pack
 head -c 150M /dev/urandom >"$lab/files/program"
 truncate -s 300M "$lab/data"
 mkfs.ext4 -qF -d "$lab/files" "$lab/data"

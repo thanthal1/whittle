@@ -138,8 +138,29 @@ Not measured yet:
 
 - `vm.swappiness`. It trades programs' memory for cached files, and the memory job uses no
   files, so it needs a job that uses both.
-- lz4 against zstd, the zram size, and `vm.dirty_bytes`.
+- lz4 against zstd, and the zram size.
 - Any of this on a real machine with 4 GB or less.
+
+### Large copies to slow disks
+
+`tests/vm/copy.sh`: 2 GB of memory, a disk held to 100 MB/s and a stick to 15. A small file is
+saved three times a second during a copy of 900 MB. Typical wait in ms, in two machines:
+
+| Limit for unwritten data | Waiting to save | The copy took |
+|---|---|---|
+| none but the kernel's: a fifth of memory | 3463, 3008 | 9.5, 9.4 s |
+| `vm.dirty_bytes` at 256 MiB, as `tune` used to suggest | 2298, 2266 | 9.4 s |
+| 256 MiB for that disk alone, as in CachyOS | 1505, 1760 | 9.4 s |
+| 64 MiB for everything | 718, 1083 | 9.4 s |
+| 64 MiB for that disk | 831, 1120 | 9.4 s |
+| **32 MiB for that disk** | 508, 497 | 9.4 s |
+| 16 MiB for that disk | 288, 288 | 9.4 s |
+
+- The wait is about what the disk needs to write that much. 32 rather than 16, so that short
+  bursts still go through at once. How often that matters was not measured.
+- By disk, so that a fast one beside it keeps its own. `tests/vm/disks.sh` checks that the rule
+  finds a hard disk and a USB stick, and not an SSD.
+- Saving on another disk was not held up by a copy to a stick either way.
 
 ### An ordinary desktop with 4 GB
 

@@ -177,6 +177,28 @@ install -Dm644 -t ~/.config/autostart systemd/whittle-focus.desktop
 
 On plain window managers, put `~/.local/bin/whittle focus on` in their startup file.
 
+## Don't wait behind large copies
+
+Linux lets a fifth of memory fill with data that still has to be written. On a slow disk,
+whatever saves next waits behind that. This rule allows 32 MiB for hard disks, eMMC and SD
+cards, and 16 for USB sticks, and leaves SSDs alone:
+
+```bash
+sudo install -Dm644 -t /etc/udev/rules.d systemd/90-whittle-slow-disks.rules
+```
+
+It counts for disks that appear after that, so restart for those built in. In a virtual
+machine with 2 GB of memory and storage as slow as cheap eMMC (`tests/vm/copy.sh`, two rounds):
+
+| | Before | With the rule |
+|---|---|---|
+| Saving a small file during a large copy | 3.0 to 3.5 s | **0.5 s** |
+| The copy itself | 9.4 s | 9.4 s |
+| A 180 MB copy to a stick says it is done after | 0.1 of 12.6 s | 11.3 of 12.5 s |
+
+Programs that write a lot at once then wait for the disk sooner. To take it back, delete
+`/etc/udev/rules.d/90-whittle-slow-disks.rules` and restart.
+
 ## Refuse modules this machine never needed
 
 This is for security, not speed. Linux loads many modules just because a program asks, and

@@ -75,6 +75,9 @@ pub enum Bench {
     /// Act like a program that is left alone with this many MiB, until the file `wake` is there
     #[command(hide = true)]
     Idle { memory: usize, wake: PathBuf },
+    /// Save a small file in this folder three times a second, until the file `end` is there
+    #[command(hide = true)]
+    Saves { dir: PathBuf, end: PathBuf },
     /// Act like a program being opened, which fills this many MiB and reads parts of this file
     #[command(hide = true)]
     Launch { memory: usize, file: PathBuf },
@@ -131,6 +134,15 @@ extern "C" fn stop(_: libc::c_int) {
     STOP.store(true, Ordering::Relaxed);
 }
 
+/// The typical one, what 95% stay under, and the worst, in milliseconds.
+fn say_spread(mut took: Vec<f64>) -> Result<()> {
+    ensure!(!took.is_empty(), "no time to do anything");
+    took.sort_by(f64::total_cmp);
+    let at = |percent| took[(took.len() - 1) * percent / 100] * 1e3;
+    say!("{:.1} {:.1} {:.1}", at(50), at(95), at(100));
+    Ok(())
+}
+
 pub fn run(command: Bench, state: &Path) -> Result<()> {
     fs::create_dir_all(state).with_context(|| format!("creating {}", state.display()))?;
     match command {
@@ -139,13 +151,9 @@ pub fn run(command: Bench, state: &Path) -> Result<()> {
             Ok(())
         }
         Bench::Used { seconds, memory, file } => {
-            let mut took = workload::be_used(seconds, memory * MIB, &file)?;
-            ensure!(!took.is_empty(), "no time to do anything");
-            took.sort_by(f64::total_cmp);
-            let at = |percent| took[(took.len() - 1) * percent / 100] * 1e3;
-            say!("{:.1} {:.1} {:.1}", at(50), at(95), at(100));
-            Ok(())
+            say_spread(workload::be_used(seconds, memory * MIB, &file)?)
         }
+        Bench::Saves { dir, end } => say_spread(workload::saves(&dir, &end)?),
         Bench::Idle { memory, wake } => {
             say!("{:.1}", workload::be_idle(memory * MIB, &wake)? * 1e3);
             Ok(())

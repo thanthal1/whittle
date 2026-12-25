@@ -1,0 +1,36 @@
+#!/bin/sh
+# The first program in the virtual machines of tests/vm/copy.sh. /settings says what to run.
+export PATH=/bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null
+. /settings
+backwards=$(cat /proc/cmdline); backwards=${backwards##*backwards=}
+mkdir /stick; mount /dev/vda /data; mount /dev/vdb /stick
+now() { read -r t _ </proc/uptime; t=${t%.*}${t#*.}; }
+all() { echo $2 >/sys/block/vda/bdi/strict_limit; echo $1 >/sys/block/vda/bdi/max_bytes; }
+stick() { echo $2 >/sys/block/vdb/bdi/strict_limit; echo $1 >/sys/block/vdb/bdi/max_bytes; }
+usual=$(cat /sys/block/vda/bdi/max_ratio)
+one() {
+    for d in vda vdb; do echo 0 >/sys/block/$d/bdi/strict_limit; echo $usual >/sys/block/$d/bdi/max_ratio; done
+    echo 20 >/proc/sys/vm/dirty_ratio; echo 10 >/proc/sys/vm/dirty_background_ratio
+    case $1 in
+        bytes*) echo $((${1#bytes} << 20)) >/proc/sys/vm/dirty_bytes; echo $((${1#bytes} << 18)) >/proc/sys/vm/dirty_background_bytes ;;
+        cap*) all $((${1#cap} << 20)) 1; stick 16777216 1 ;;
+    esac
+    # A large copy on the disk everything is on, with something being saved meanwhile.
+    rm -f /tmp/end; whittle bench saves /data /tmp/end >/tmp/saves & saving=$!
+    now; a=$t; dd if=/dev/zero of=/data/copy bs=1M count=900 2>/dev/null; now; said=$((t - a))
+    sync /data/copy; now; done=$((t - a)); echo >/tmp/end; wait $saving
+    rm /data/copy; sync
+    # A copy to a stick, with something being saved on the other disk.
+    rm -f /tmp/end; whittle bench saves /data /tmp/end >/tmp/saves2 & saving=$!
+    now; a=$t; dd if=/dev/zero of=/stick/copy bs=1M count=180 2>/dev/null; now; said2=$((t - a))
+    sync /stick/copy; now; done2=$((t - a)); echo >/tmp/end; wait $saving
+    rm /stick/copy; sync
+    echo "result $1 $(cat /tmp/saves) $said $done $(cat /tmp/saves2) $said2 $done2"
+    echo 3 >/proc/sys/vm/drop_caches
+}
+if [ $backwards = 1 ]; then order=; for s in $setups; do order="$s $order"; done; setups=$order; fi
+for s in $setups; do one $s; done
+echo "=== end"
+echo o >/proc/sysrq-trigger
+sleep 60

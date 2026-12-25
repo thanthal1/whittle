@@ -22,6 +22,10 @@ pub struct Machine {
     dirty_limit: u64,
     /// The disk that holds the system is a hard disk, eMMC or SD card.
     slow_disk: bool,
+    /// Something limits unwritten data for each slow disk as it appears.
+    disks_capped: bool,
+    /// The system is on a disk that wants to hear which space is free, and nothing tells it.
+    untrimmed: bool,
     /// Kill a program rather than thrash, when this many milliseconds of recent use no
     /// longer fit. Missing on kernels without the multi-generational LRU.
     thrash_guard: Option<u64>,
@@ -70,7 +74,7 @@ impl Processor {
         let mut add = |id, kind, title: &str, setting: &str, now: &str, suggested: &str, why, try_it: &str| {
             list.push(Suggestion {
                 id, kind, title: title.into(), setting: setting.into(), now: now.into(),
-                suggested: suggested.into(), why, try_it: Some(try_it.into()),
+                suggested: suggested.into(), why, try_it: Some(try_it.into()), keep_it: None,
             })
         };
         // On these two it only means that the hardware picks the speed.
@@ -137,6 +141,8 @@ pub struct Suggestion {
     why: &'static str,
     /// A command that sets it until the next restart, where one is enough.
     try_it: Option<String>,
+    /// A command that sets it for good.
+    keep_it: Option<String>,
 }
 
 impl Machine {
@@ -181,11 +187,18 @@ impl Machine {
         });
 
         let mounts = read("proc/mounts").unwrap_or_default();
-        let system_disk = mounts.lines().find_map(|l| {
-            let mut words = l.split_whitespace();
-            let device = words.next()?;
-            (words.next()? == "/").then(|| device.to_string())
-        });
+        let (system_disk, options) = mounts
+            .lines()
+            .find_map(|l| {
+                let words: Vec<&str> = l.split_whitespace().collect();
+                (*words.get(1)? == "/").then(|| (words[0].to_string(), words.get(3).unwrap_or(&"").to_string()))
+            })
+            .unzip();
+        let trims_itself = options.is_some_and(|o| o.split(',').any(|o| o.starts_with("discard")));
+        let trimmed = trims_itself
+            || ["etc/systemd/system", "usr/lib/systemd/system", "lib/systemd/system"]
+                .iter()
+                .any(|dir| root.join(dir).join("timers.target.wants/fstrim.timer").symlink_metadata().is_ok());
         Ok(Machine {
             ram,
             swaps: swaps.collect(),
@@ -195,6 +208,11 @@ impl Machine {
                 Some(bytes) if bytes > 0 => bytes,
                 _ => ram / 100 * number("proc/sys/vm/dirty_ratio").unwrap_or(20),
             },
+            disks_capped: disks_capped(root),
+            // Without systemd there is no telling what else might do it.
+            untrimmed: !trimmed
+                && root.join("run/systemd/system").exists()
+                && system_disk.as_deref().is_some_and(|d| wants_trimming(root, d)),
             slow_disk: system_disk.is_some_and(|d| is_slow(root, &d)),
             thrash_guard: number("sys/kernel/mm/lru_gen/min_ttl_ms"),
             processor: Processor::read(root),
@@ -208,7 +226,7 @@ impl Machine {
         let zram_size = self.ram.min(8 * GIB);
         let mut add = |id, kind, title: &str, setting: &str, now: String, suggested: String, why, try_it| {
             list.push(Suggestion {
-                id, kind, title: title.into(), setting: setting.into(), now, suggested, why, try_it,
+                id, kind, title: title.into(), setting: setting.into(), now, suggested, why, try_it, keep_it: None,
             })
         };
         let Some((swap, zram)) = zram else {
@@ -262,18 +280,40 @@ impl Machine {
     /// Suggestions that do not depend on the kind of swap.
     fn common(&self, list: &mut Vec<Suggestion>) {
         self.processor.suggest(list);
-        const LIMIT: u64 = 256 << 20;
-        if self.slow_disk && self.dirty_limit > 2 * LIMIT {
+        if !self.disks_capped {
+            // Sticks come and go, so this is of use to everyone, but not as often.
+            let (kind, title) = match self.slow_disk {
+                true => (Kind::Likely, "Write to slow disks sooner"),
+                false => (Kind::Try, "Write to USB sticks and other slow disks sooner"),
+            };
             list.push(Suggestion {
-                id: "dirty-bytes",
-                kind: Kind::Try,
-                title: "Write to the slow disk sooner".into(),
-                setting: "vm.dirty_bytes".into(),
+                id: "slow-disks",
+                kind,
+                title: title.into(),
+                setting: "unwritten data for each slow disk".into(),
                 now: format!("up to {}", crate::bytes(self.dirty_limit)),
-                suggested: crate::bytes(LIMIT),
-                why: "Copying a large file can leave this much waiting to be written. On a slow \
-                      disk, anything else that saves then waits behind it for seconds.",
-                try_it: Some(format!("sudo sysctl vm.dirty_bytes={LIMIT}")),
+                suggested: "32 MiB, or 16 for sticks".into(),
+                why: "In a test, saving a small file during a large copy took 3.2 seconds, and 0.5 \
+                      with this. The copy took no longer. A copy to a stick said it was done after \
+                      0.1 of its 12.6 seconds, and after 11 with this. Run the command in whittle's \
+                      folder. It counts for disks that appear after it.",
+                try_it: None,
+                keep_it: Some("sudo install -Dm644 -t /etc/udev/rules.d systemd/90-whittle-slow-disks.rules".into()),
+            });
+        }
+        if self.untrimmed {
+            list.push(Suggestion {
+                id: "trim",
+                kind: Kind::Likely,
+                title: "Tell the SSD which space is free".into(),
+                setting: "fstrim.timer".into(),
+                now: "off".into(),
+                suggested: "once a week".into(),
+                why: "An SSD that never hears which files are gone keeps moving their contents \
+                      about, which can slow down writing and wears it. Ubuntu and Fedora do this \
+                      for everyone. It has not been measured here.",
+                try_it: None,
+                keep_it: Some("sudo systemctl enable --now fstrim.timer".into()),
             });
         }
         if let Some(guard) = self.thrash_guard {
@@ -289,6 +329,7 @@ impl Machine {
                           program once a second's worth of recent use no longer fits, which can \
                           lose unsaved work.",
                     try_it: Some("echo 1000 | sudo tee /sys/kernel/mm/lru_gen/min_ttl_ms".into()),
+                    keep_it: None,
                 });
             }
         }
@@ -345,6 +386,9 @@ pub fn show(machine: &Machine, history: &crate::history::History) {
             if let Some(command) = &s.try_it {
                 say!("    Until the next restart:  {command}");
             }
+            if let Some(command) = &s.keep_it {
+                say!("    For good:  {command}");
+            }
         }
     }
     if list.is_empty() {
@@ -364,10 +408,33 @@ fn is_slow(root: &Path, device: &str) -> bool {
     }
     // A partition has no queue of its own; the disk it is on does.
     let Ok(dir) = fs::canonicalize(root.join("sys/class/block").join(name)) else { return false };
-    dir.ancestors()
-        .take(2)
-        .find_map(|d| fs::read_to_string(d.join("queue/rotational")).ok())
-        .is_some_and(|r| r.trim() == "1")
+    queue(&dir, "rotational").is_some_and(|r| r == "1")
+}
+
+/// A setting of a disk, or of the disk that a partition is on.
+fn queue(dir: &Path, setting: &str) -> Option<String> {
+    let text = dir.ancestors().take(2).find_map(|d| fs::read_to_string(d.join("queue").join(setting)).ok())?;
+    Some(text.trim().to_string())
+}
+
+/// Encrypted disks only pass it on if they were told to, and say so here.
+fn wants_trimming(root: &Path, device: &str) -> bool {
+    let device = root.join(device.trim_start_matches('/'));
+    let device = fs::canonicalize(&device).unwrap_or(device);
+    let Some(name) = device.file_name() else { return false };
+    let Ok(dir) = fs::canonicalize(root.join("sys/class/block").join(name)) else { return false };
+    queue(&dir, "rotational").is_some_and(|r| r == "0")
+        && queue(&dir, "discard_max_bytes").and_then(|n| n.parse::<u64>().ok()).is_some_and(|n| n > 0)
+}
+
+fn disks_capped(root: &Path) -> bool {
+    ["etc/udev/rules.d", "run/udev/rules.d", "usr/lib/udev/rules.d", "lib/udev/rules.d"]
+        .iter()
+        .filter_map(|dir| fs::read_dir(root.join(dir)).ok())
+        .flatten()
+        .flatten()
+        .filter_map(|file| fs::read_to_string(file.path()).ok())
+        .any(|rules| rules.lines().any(|l| !l.trim_start().starts_with('#') && l.contains("bdi/max_bytes")))
 }
 
 fn wrap(text: &str, width: usize) -> Vec<String> {
@@ -398,6 +465,8 @@ mod tests {
             swappiness: 60,
             dirty_limit: ram_gib * GIB / 5,
             slow_disk: false,
+            disks_capped: true,
+            untrimmed: false,
             thrash_guard: Some(0),
             processor: Processor::default(),
         }
@@ -415,10 +484,18 @@ mod tests {
     #[test]
     fn a_small_machine_on_a_hard_disk() {
         let disk = Swap { name: "sda2".into(), size: 4 * GIB, used: 0, zram: None };
-        let slow = Machine { slow_disk: true, ..machine(4, vec![disk]) };
+        let slow = Machine { slow_disk: true, disks_capped: false, ..machine(4, vec![disk]) };
         // zswap makes sense in front of a disk, so it is not questioned.
-        assert_eq!(ids(&Machine { zswap: true, ..slow }), ["zram", "dirty-bytes", "thrash-guard"]);
+        assert_eq!(ids(&Machine { zswap: true, ..slow }), ["zram", "slow-disks", "thrash-guard"]);
         assert_eq!(ids(&machine(4, vec![])), ["zram", "thrash-guard"]);
+    }
+
+    #[test]
+    fn disks() {
+        let m = Machine { untrimmed: true, disks_capped: false, ..machine(4, vec![]) };
+        let list = m.suggest();
+        let kind = |id| list.iter().find(|s| s.id == id).unwrap().kind;
+        assert!(kind("trim") == Kind::Likely && kind("slow-disks") == Kind::Try);
     }
 
     #[test]

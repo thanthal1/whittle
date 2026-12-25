@@ -284,7 +284,7 @@ work on each in turns, three times 0.2 seconds. It also adds up how long heat sl
 `focus` goes by the measured speeds, and by the rating until there are any.
 
 The first look, on 2026-12-25: the four fast cores of the i7-1260P were within 1 to 3% of
-each other and the slow ones at 71 to 73%, so it has no golden core. Heat had slowed the fast
+each other and the slow ones at 70 to 73%, so it has no golden core. Heat had slowed the fast
 cores 21, 29, 50 and 46 times since startup, so the last two run hotter.
 
 Looked at, and left alone:

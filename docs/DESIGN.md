@@ -17,7 +17,7 @@ Each stage has a question that decides whether the next one is worth building.
 |---|---|---|---|
 | 1 | Record, catalog, plan | Does the set of modules in use settle within weeks? | Built, collecting data |
 | 2 | Benchmarks | Can it detect a known change, such as zram on or off? | Yes for large changes. Small ones need a quiet machine |
-| 3 | Memory and disk tuning, with undo | Does it clearly help a 4 GB machine over its distribution's defaults? | `tune` suggests. Applying and undoing are next |
+| 3 | Memory and disk tuning, with undo | Does it clearly help a 4 GB machine over its distribution's defaults? | `tune` suggests. A first look says yes, against swap on a disk. Applying and undoing are next |
 | 4 | Block and restore modules | Is a wrongly blocked module restored without the user noticing? | |
 | 5 | Choose a `sched_ext` scheduler | Does any beat the default on this machine? | |
 | 6 | Kernel built from the machine's own AutoFDO profile | Does a manual trial gain at least 3% on real work? | |
@@ -93,7 +93,7 @@ systemd watchdog, which would be killed as hung; fan control and hardware watchd
 freezing could overheat or reset the machine; and storage daemons.
 
 `tests/vm/quiet.sh` checks it in virtual machines: success, failure, Ctrl-C, a shell, the
-time limit, whittle being killed, and a desktop that won't give up the screen. Not covered:
+time limit, whittle being killed, `--as-me`, and a desktop that won't give up the screen. Not covered:
 a real graphical desktop, CPU settings on real hardware, and timers that start new
 services midway, which are not frozen.
 
@@ -140,6 +140,30 @@ Not measured yet:
   files, so it needs a job that uses both.
 - lz4 against zstd, the zram size, and `vm.dirty_bytes`.
 - Any of this on a real machine with 4 GB or less.
+
+### An ordinary desktop with 4 GB
+
+The numbers above are for one job that does nothing but use memory. `tests/vm/everyday.sh`
+asks what a person would notice: a 4 GB machine with a Plasma desktop, an unmodified Arch
+kernel and storage as slow as cheap eMMC, where someone opens 20 heavy tabs in Chromium,
+goes round them twice, and then starts Firefox. Each setup gets its own boot.
+
+First look on 2026-12-24, **one round, desktop in use, so not proof**:
+
+| | disk | disk, zswap | zram, zswap | zram |
+|---|---|---|---|---|
+| Switch tabs, 20 open | 1.07 s | 0.62 s | 0.58 s | 0.50 s |
+| Slowest switch | 14.3 s | 2.3 s | 2.2 s | 2.2 s |
+| Open 20 tabs | 81 s | 68 s | 58 s | 55 s |
+| Start Firefox after that | 38 s | 48 s | 21 s | 31 s |
+
+- With 3 tabs open swap is never used, so there is nothing to gain. That row differed by
+  up to 30% anyway, which shows how little one round can be trusted.
+- 14 lighter tabs still fitted in 4 GB. Tabs here hold about 150 MB of made-up records.
+- Two later boots of `zram` gave 0.51 s a switch and 57 s to open, but 24 to 32 s for Firefox.
+
+Known limits: the pages are made up, the graphics are drawn by the processor, there is no
+systemd in the machine, and the processor is faster than a cheap one.
 
 ## Stage 4: blocking
 

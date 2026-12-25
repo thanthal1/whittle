@@ -58,6 +58,13 @@ normal 0 60
 check "the other setting was tried" grep -qx 1 /run/tried
 check "the first setting is back" [ "$(cat /proc/sys/vm/page-cluster)" = "$before" ]
 
+echo "=== a command run as whoever asked"
+begin "cd /usr/share && SUDO_UID=65534 SUDO_GID=65534 whittle quiet --as-me -- sh -c 'id -u; pwd; echo x >/run/mine'"
+normal 1
+check "it ran as them" grep -qx 65534 /run/output
+check "it ran in their folder" grep -qx /usr/share /run/output
+check "it could not write where only root may" [ ! -e /run/mine ]
+
 echo "=== a command that fails"
 begin "whittle quiet -- false"; normal 1
 

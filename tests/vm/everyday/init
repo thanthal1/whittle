@@ -1,0 +1,59 @@
+#!/bin/bash
+# The first program in the machine. Sets up swap as the kernel's command line asks,
+# then uses the desktop as an ordinary user.
+export PATH=/usr/bin LANG=C.UTF-8
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t devtmpfs dev /dev 2>/dev/null
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o mode=1777 shm /dev/shm
+mount -t tmpfs run /run
+mount -t cgroup2 cgroup /sys/fs/cgroup
+ln -sf /proc/self/fd /dev/fd
+ip link set lo up
+echo lab >/proc/sys/kernel/hostname
+install -d -m 700 -o 1000 -g 1000 /run/user/1000 /home/user
+install -d -m 1777 /tmp /tmp/.X11-unix
+mkdir -p /run/dbus
+chmod 666 /dev/fuse
+dbus-daemon --system --fork
+
+# Always both, so every setup is the same machine.
+for module in /test/*.ko; do insmod $module; done
+chmod 666 /dev/dri/*
+
+setup=$(</proc/cmdline)
+setup=${setup##*setup=}
+setup=${setup%% *}
+zswap=N zram= swappiness=60
+case $setup in
+    disk) ;;
+    disk-zswap) zswap=Y ;;
+    zram-zswap) zram=1 zswap=Y ;;
+    zram) zram=1 ;;
+    zram-150) zram=1 swappiness=150 ;;
+    *) echo "unknown setup $setup" ;;
+esac
+echo $zswap >/sys/module/zswap/parameters/enabled
+echo $swappiness >/proc/sys/vm/swappiness
+if [ $zram ]; then
+    # What manifest and zram-generator set up: as large as memory, with zstd.
+    echo zstd >/sys/block/zram0/comp_algorithm
+    awk '/MemTotal/ {print $2 "K"}' /proc/meminfo >/sys/block/zram0/disksize
+    mkswap /dev/zram0 >/dev/null
+    swapon -p 100 /dev/zram0
+else
+    swapon /dev/vdb
+fi
+if grep -q 'shell' /proc/cmdline; then bash; fi
+cd /home/user
+HOME=/home/user XDG_RUNTIME_DIR=/run/user/1000 \
+    setpriv --reuid 1000 --regid 1000 --clear-groups \
+    dbus-run-session -- python3 -u /test/use.py "$setup" 2>/run/errors
+echo "exit $?"
+grep -v -i -E "portal|dbus-daemon|^KMS:|^MESA" /run/errors | head -c 20000
+dmesg | grep -i -E 'out of memory|oom-kill' | head -5
+echo "=== end"
+echo o >/proc/sysrq-trigger
+sleep 60

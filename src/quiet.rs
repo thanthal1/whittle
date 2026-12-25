@@ -46,10 +46,14 @@ pub struct Quiet {
     /// Open a shell in the quiet state, and leave when it exits
     #[arg(long, conflicts_with = "command")]
     shell: bool,
+    /// Run the command as you, in this folder, instead of as root in /. For something that
+    /// needs a quiet machine but no special rights, such as a virtual machine
+    #[arg(long)]
+    as_me: bool,
     /// Show what would be frozen and changed, and do nothing
     #[arg(long)]
     dry_run: bool,
-    /// What to run, as root [default: whittle bench check]
+    /// What to run, as root unless --as-me [default: whittle bench check]
     #[arg(last = true)]
     command: Vec<String>,
 }
@@ -145,6 +149,7 @@ pub fn run(options: Quiet) -> Result<()> {
         "already in the quiet state, or it did not end cleanly. \
          To leave it: systemctl stop {UNIT}; sh {RUN}/undo; rm -r {RUN}"
     );
+    let caller = options.as_me.then(Caller::find).transpose()?;
     let console = free_console()?;
 
     say!("Switching to a text screen and freezing everything else.");
@@ -154,8 +159,15 @@ pub fn run(options: Quiet) -> Result<()> {
         .args(["--quiet", "--wait", "--collect", "--expand-environment=no"])
         .arg(format!("--unit={UNIT}"))
         .arg(format!("--slice={SLICE}"))
-        .args(["--setenv=HOME=/root", "--setenv=XDG_STATE_HOME=/var/lib", "--setenv=TERM=linux"])
+        .arg("--setenv=TERM=linux")
         .arg(format!("--setenv={MARK}=1"));
+    match &caller {
+        Some(who) => start
+            .arg(format!("--setenv=HOME={}", who.home))
+            .arg("--working-directory")
+            .arg(std::env::current_dir()?),
+        None => start.args(["--setenv=HOME=/root", "--setenv=XDG_STATE_HOME=/var/lib"]),
+    };
     for property in [
         "Type=exec".to_string(),
         "StandardInput=tty-force".into(),
@@ -179,6 +191,11 @@ pub fn run(options: Quiet) -> Result<()> {
         start.arg("--shell");
     }
     start.arg("--");
+    if let Some(who) = &caller {
+        // Only the command changes user. Freezing and coming back still need root.
+        start.arg("setpriv").arg(format!("--reuid={}", who.uid)).arg(format!("--regid={}", who.gid));
+        start.args(["--init-groups", "--"]);
+    }
     match options.command.split_first() {
         // Found through our own path: root's PATH may not have it.
         Some((first, rest)) if first == "whittle" => start.arg(&me).args(rest),
@@ -203,6 +220,28 @@ pub fn run(options: Quiet) -> Result<()> {
     ensure!(entered, "could not start. See: journalctl -u {UNIT}");
     ensure!(status.success(), "the command did not finish successfully");
     Ok(())
+}
+
+/// Who asked, seen through sudo.
+struct Caller {
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    home: String,
+}
+
+impl Caller {
+    fn find() -> Result<Caller> {
+        let id = |name| std::env::var(name).ok().and_then(|v| v.parse().ok());
+        let (Some(uid), Some(gid)) = (id("SUDO_UID"), id("SUDO_GID")) else {
+            bail!("--as-me needs to know who you are. Start it as yourself, without root");
+        };
+        // SAFETY: nothing else here uses the static entry that this returns.
+        let entry = unsafe { libc::getpwuid(uid) };
+        ensure!(!entry.is_null(), "there is no user {uid}");
+        // SAFETY: a found entry has a home, ending in a null byte.
+        let home = unsafe { std::ffi::CStr::from_ptr((*entry).pw_dir) };
+        Ok(Caller { uid, gid, home: home.to_string_lossy().into() })
+    }
 }
 
 /// The part that runs in the service, on the text console.

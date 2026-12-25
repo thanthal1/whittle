@@ -1,0 +1,89 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>loading</title>
+<style>
+  body { font: 15px sans-serif; margin: 0; background: #f4f4f6 }
+  article { background: #fff; margin: 12px auto; padding: 14px; width: 900px; border-radius: 8px; box-shadow: 0 1px 4px #0003 }
+  canvas { width: 420px; border-radius: 6px; margin: 4px }
+</style>
+<main></main>
+<script>
+// Stands in for a web app such as mail or a social feed: tens of megabytes of records in
+// memory, a long list on screen, and pictures. The same number always makes the same page.
+const options = new URLSearchParams(location.search)
+let seed = Number(options.get("n")) * 7919 + 17
+const random = () => {
+  seed = (seed + 0x6d2b79f5) | 0
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+}
+const letters = "etaoinshrdlucmfwypvbgkqjxz"
+const letter = () => letters[Math.floor(random() ** 2 * 26)]
+const words = Array.from({ length: 6000 }, () =>
+  Array.from({ length: 2 + Math.floor(random() * 8) }, letter).join(""))
+const word = () => words[Math.floor(random() ** 2 * words.length)]
+// Built from an array, so the text is stored whole rather than as shared pieces.
+const sentence = n => Array.from({ length: n }, word).join(" ")
+
+const phrases = Array.from({ length: 4000 }, () => sentence(10))
+const phrase = () => phrases[Math.floor(random() * phrases.length)]
+
+const records = []
+const wanted = Number(options.get("mb") || 150) * 1000
+for (let i = 0; i < wanted; i++) {
+  records.push({
+    id: i, key: Math.floor(random() * 1e15).toString(36), from: sentence(2), text: Array.from({ length: 9 }, phrase).join(" "),
+    time: 1.7e12 + random() * 1e10, seen: random() < 0.5, scores: [random(), random(), random()],
+  })
+}
+
+const main = document.querySelector("main")
+const show = list => {
+  main.replaceChildren(...list.map(r => {
+    const item = document.createElement("article")
+    const title = document.createElement("h3")
+    title.textContent = r.from
+    item.append(title, r.text)
+    return item
+  }))
+}
+for (let i = 0; i < 4; i++) {
+  const c = document.createElement("canvas")
+  c.width = 1200
+  c.height = 800
+  const g = c.getContext("2d", { willReadFrequently: true })
+  const image = g.createImageData(1200, 800)
+  const [a, b, d] = [random() * 9, random() * 9, random() * 9]
+  for (let p = 0, y = 0; y < 800; y++) for (let x = 0; x < 1200; x++, p += 4) {
+    const grain = random() * 12
+    image.data[p] = 128 + 90 * Math.sin(x / 190 + a) + grain
+    image.data[p + 1] = 128 + 90 * Math.sin(y / 140 + b) + grain
+    image.data[p + 2] = 128 + 90 * Math.sin((x + y) / 230 + d) + grain
+    image.data[p + 3] = 255
+  }
+  g.putImageData(image, 0, 0)
+  document.body.prepend(c)
+}
+
+const painted = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))
+let turn = 0
+// What coming back to a tab costs: wait until it is on screen, look through a quarter of
+// the records for something, show it, and paint.
+async function comeBack() {
+  while (document.visibilityState !== "visible") await new Promise(r => setTimeout(r, 1))
+  const term = words[100 + turn * 13]
+  const found = []
+  for (let i = turn++ % 4; i < records.length; i += 4)
+    if (records[i].text.includes(term) && found.push(records[i]) > 400) found.shift()
+  show(found.slice(-60))
+  await painted()
+  return found.length
+}
+show(records.slice(0, 60))
+painted().then(() => {
+  document.title = "ready"
+  const tell = options.get("tell")
+  if (tell) fetch(tell, { mode: "no-cors" })
+})
+</script>

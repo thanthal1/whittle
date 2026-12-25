@@ -89,6 +89,7 @@ whittle bench compare stock tuned
 ```bash
 whittle quiet                              # runs `whittle bench check`
 whittle quiet -- whittle bench run --as stock
+whittle quiet --as-me -- ./my-test.sh      # as you, in this folder, instead of as root
 whittle quiet --shell                      # look around, and type exit to leave
 whittle quiet --dry-run                    # show what it would do
 ```
@@ -104,7 +105,7 @@ the command ends, everything carries on and the results appear in your terminal.
 - **Save your work anyway.** Network connections and calls may drop, clocks inside virtual
   machines fall behind, and your screen may lock when you return.
 - Frozen programs keep their memory. Close big ones before testing with `--fill-ram`.
-- It runs as root, and asks through sudo. Results saved with `bench run` go to
+- It runs commands as root unless given `--as-me`, and asks through sudo. Root's results saved with `bench run` go to
   `/var/lib/whittle`: compare them with `whittle --state /var/lib/whittle bench compare`.
 
 ## Settings

@@ -12,6 +12,7 @@ mod bench;
 mod catalog;
 mod config;
 mod cores;
+mod desktop;
 mod focus;
 mod harden;
 mod history;

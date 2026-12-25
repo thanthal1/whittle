@@ -4,8 +4,8 @@
 
 - **Prove it.** A performance change stays only if it clearly beats run-to-run noise.
 - **Undo everything.** whittle writes only its own files and saves what was there.
-- **Cost nothing when idle.** No daemon. A timer records, and the kernel's own module
-  requests trigger everything else.
+- **Cost nothing when idle.** A timer records, and the kernel's own module requests trigger
+  the blocking. Only `focus` keeps running, and it waits for the desktop to say something.
 - **Never trade security for speed.** CPU mitigations are left alone.
 - **Stand alone.** It works on any distribution and knows nothing about Manifest OS.
 
@@ -18,7 +18,7 @@ Each stage has a question that decides whether the next one is worth building.
 | 1 | Record, catalog, plan | Does the set of modules in use settle within weeks? | Built, collecting data |
 | 2 | Benchmarks | Can it detect a known change, such as zram on or off? | Yes for large changes. Small ones need a quiet machine |
 | 3 | Memory and disk tuning, with undo | Does it clearly help a 4 GB machine over its distribution's defaults? | `tune` suggests. A first look says yes, against swap on a disk. Applying and undoing are next |
-| 4 | Block and restore modules | Is a wrongly blocked module restored without the user noticing? | |
+| 4 | Block modules for security | Is a wrongly blocked module easy to find and allow? | Built as `harden`, off unless configured. Not lived with yet |
 | 5 | Choose a `sched_ext` scheduler | Does any beat the default on this machine? | |
 | 6 | Kernel built from the machine's own AutoFDO profile | Does a manual trial gain at least 3% on real work? | |
 
@@ -328,11 +328,40 @@ Known limits:
 - Thrashing guards, as in CachyOS, may end a program before any of this matters. They were
   off for these tests.
 - Beside a compile that leaves room, it costs the compile 6% for almost nothing.
-- Programs in one unit count as one for the share. Some desktops start everything in one.
+- On X11 the window manager and the display server get no share of their own.
 - Two windows side by side: only the one with the focus counts as in use.
 - Measured on one laptop, with a made-up window. No game or browser yet.
 - Where all cores are alike, or run one thread each, the parts that do not apply are left
   out. That has not been measured.
+
+### Every desktop
+
+There is no one way to ask which window is in use, so these are tried in turn: niri's, Sway's
+and Hyprland's own sockets, the two Wayland protocols for taskbars, a KWin script, a GNOME
+Shell extension, and `_NET_ACTIVE_WINDOW` on X11. The Wayland protocols give only a name, which
+is matched to a process. If several programs match, all of them count as in use.
+
+`tests/desktops.sh` runs twelve real ones in a sandbox. Hyprland and COSMIC run inside another
+desktop there, and for Xfce, MATE and Cinnamon it is the window manager alone.
+
+The share is by systemd unit, and not every desktop gives each program one. Late frames after
+the first 3 s, beside 16 compressors in power-saver mode, three rounds each
+(`ONE=1` and `ONE=session` in `tests/focus-speed.sh`):
+
+| Both programs in | Nothing | Everything but the share | A unit for each |
+|---|---|---|---|
+| one unit | 87% | 90% | **1.5%** |
+| the login session | 89% | not measured | **1.0%** |
+
+- Without the share, the rest makes it no better, and the typical frame took longer. So
+  without systemd only the disk part is left.
+- In the login session, moving only the program in use is not enough (84% late). The session
+  and the user's units are siblings that only root can weigh, so a job left behind gets half.
+  So whatever is busy in that session is moved as well, as a whole program: up to the last
+  process that did not also start the program in use. The display server, window managers and
+  sound servers stay.
+- The request goes to systemd's private socket, as with `systemctl`. On the test laptop the
+  user's systemd had dropped off the message bus, and calls to it there were never answered.
 
 ## Cores
 
@@ -357,27 +386,34 @@ Looked at, and left alone:
 
 ## Stage 4: blocking
 
-For each module to block, write a modprobe rule:
+`whittle harden on` writes a modprobe rule for each module to block. It logs the refusal, or
+loads the module after all if the kernel was started with `whittle=off`:
 
 ```
-install foo /usr/lib/whittle/restore foo
+install foo read -r c </proc/cmdline; case " $c " in *" whittle=off "*) exec modprobe --ignore-install foo;; esac; echo "whittle refused foo" >/dev/kmsg; false
 ```
 
-A request for `foo` then runs the helper, which logs it, applies the policy, and loads
-the module with `modprobe --ignore-install foo` or refuses. No files move, so package
-updates are unaffected.
+No files move, so package updates are unaffected, and no helper has to exist for it to work.
 
-- Modules that drive hardware load by themselves and are remembered.
-- Modules that software asks for by name need approval. Any local user can trigger those
-  requests, so restoring them freely would undo the protection.
+The plan was to load blocked modules after all when they were needed. For modules that
+software asks for, that would undo the protection, since any local user can cause those
+requests. For drivers it would protect against nothing but the hardware that is plugged in.
+So nothing is loaded behind your back: `"software"` leaves drivers alone, and `"all"` refuses
+them until you allow them.
 
-To settle before building it:
+What was to be settled, tested in a virtual machine with a real kernel (`tests/vm/harden.sh`):
 
-- Does udev run `install` rules on every target distribution?
-- Do thousands of rules slow down boot? Every `modprobe` reads them all.
-- How does the helper ask, when it runs as root with no terminal?
-- A blocked boot must recover: changes are on trial until a boot is confirmed healthy,
-  and a stock boot entry ignores them.
+- **Does udev heed `install` rules?** Yes, on Arch, for a USB sound card plugged in while
+  running. Other distributions have not been tried.
+- **Do thousands of rules slow down boot?** No difference that could be measured. Each
+  `modprobe` takes 5 ms more with 1,600 rules and 12 ms with 5,600.
+- **How does it ask?** It doesn't. `harden status` shows what was refused.
+- **How does a blocked boot recover?** With `whittle=off` on the kernel's command line.
+
+A module counts as asked for by software if it has an alias that is not a hardware ID, and as
+a driver's helper, which stays open, if any driver needs it. It is blocked only if no installed
+kernel has reason to keep it. Modules from outside the kernel's own tree are never blocked,
+since someone installed those on purpose.
 
 ## Working with a configuration manager
 

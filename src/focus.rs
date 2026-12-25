@@ -18,20 +18,27 @@
 //!
 //! systemd sets the share, in the user's own session, and a user may mark and place their
 //! own programs, so none of this needs root. What was changed is noted before the change,
-//! and systemd undoes it whenever the service ends, for any reason.
+//! and undone whenever watching ends, for any reason.
+//!
+//! All but the disk goes by systemd unit. Some desktops start every program in one, and then
+//! the program in use gets one of its own, as GNOME and KDE do for all. That is the one thing
+//! that stays until the program ends, and it changes nothing by itself. Without a share of its
+//! own, keeping others off its core makes a program slower, so without systemd only the disk
+//! part is left.
 
 use crate::cores::{self, place, placement};
-use anyhow::{bail, ensure, Context, Result};
+use crate::desktop::{self, Desktop, Window};
+use anyhow::{ensure, Context, Result};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
+use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 const UNIT: &str = "whittle-focus";
@@ -55,6 +62,14 @@ pub enum Focus {
     Off,
     /// Show whether it is on and what it is doing
     Status,
+    /// Add the extension that GNOME needs for this
+    Gnome,
+    /// Print which program is in use, whenever that changes
+    #[command(hide = true)]
+    Who,
+    /// Watch, and undo everything once that ends. For systems without systemd
+    #[command(hide = true)]
+    Keep,
     /// Watch in the foreground. What `on` starts
     #[command(hide = true)]
     Watch {
@@ -67,51 +82,102 @@ pub enum Focus {
 }
 
 pub fn run(command: Focus, notes: Option<&Path>, history: &Path) -> Result<()> {
+    let own = runtime_dir(history);
+    let given = notes;
+    let notes = notes.unwrap_or(&own);
     let changes = || Changes::load(notes);
     match command {
-        Focus::On => on(),
+        Focus::On => on(notes, given),
         Focus::Off => {
-            ensure!(active(), "it is not on");
-            systemctl(&["stop", UNIT])?;
+            ensure!(active(notes), "it is not on");
+            match watcher(notes) {
+                Some(pid) => end(pid, notes)?,
+                None => drop(systemctl(&["stop", UNIT])?),
+            }
             say!("Off. Everything is as it was.");
             Ok(())
         }
         Focus::Status => {
-            if !active() {
+            if !active(notes) {
                 say!("Off. Turn it on with `whittle focus on`.");
                 return Ok(());
             }
-            let changes = changes()?;
-            say!("On. {}", if changes.shares.is_empty() { "Nothing goes first right now." } else { "Going first:" });
-            for unit in changes.shares.keys() {
-                say!("  {}", readable(unit));
-            }
-            if changes.mark.is_some() {
-                say!("\nOthers are busy, so nothing shares a core with the program in use.");
-            }
-            if changes.disk {
-                say!("\nThe disk is busy, so others that use it a lot wait their turn.");
-            }
-            if changes.memory.is_empty() {
-                say!("\nIts memory is not protected, which needs root once. See the README.");
-            }
-            say!("\nWhat it did: journalctl --user -u {UNIT}");
+            status(&changes()?, watcher(notes).is_none());
             Ok(())
         }
+        Focus::Gnome => desktop::add_to_gnome(),
+        Focus::Who => {
+            let desktop = Desktop::find()?;
+            say!("Asking {}", desktop.name);
+            for window in desktop.follow() {
+                let names: Vec<String> = window?.iter().map(|pid| format!("{} ({pid})", name_of(*pid))).collect();
+                say!("{}", if names.is_empty() { "nothing".into() } else { names.join(", ") });
+            }
+            Ok(())
+        }
+        Focus::Keep => keep(notes, given),
         Focus::Watch { slice } => watch(&slice, changes()?, history),
         Focus::Undo => changes()?.undo(),
     }
 }
 
-fn on() -> Result<()> {
-    ensure!(!active(), "it is already on");
-    // Fail here, where it can be read, rather than in the service.
-    let socket = socket()?;
-    in_use(&socket)?;
+fn status(changes: &Changes, by_systemd: bool) {
+    match changes.using.as_slice() {
+        [] => say!("On. No program is in use right now."),
+        names => say!("On. In use: {}", names.join(", ")),
+    }
+    if changes.mark.is_some() || !changes.placed.is_empty() {
+        say!("\nOthers are busy, so it keeps to fast cores and shares them with nobody.");
+    }
+    if changes.disk {
+        say!("\nThe disk is busy, so others that use it a lot wait their turn.");
+    }
+    if !changes.using.is_empty() && changes.shares.is_empty() {
+        say!("\nWithout systemd it only goes first for the disk.");
+    } else if !changes.using.is_empty() && changes.memory.is_empty() {
+        say!("\nIts memory is not protected, which needs root once. See the README.");
+    }
+    if by_systemd {
+        say!("\nWhat it did: journalctl --user -u {UNIT}");
+    }
+}
+
+/// Where notes are kept: a folder that is emptied when you log out, if there is one.
+fn runtime_dir(state: &Path) -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or(state.to_path_buf())
+}
+
+/// Whether systemd runs this user's session.
+fn has_systemd() -> bool {
+    Path::new("/run/systemd/system").exists() && systemctl(&["show", "--property=Version"]).is_ok()
+}
+
+fn on(notes: &Path, given: Option<&Path>) -> Result<()> {
+    ensure!(!active(notes), "it is already on");
+    // Fail here, where it can be read, rather than in the background.
+    let desktop = Desktop::find()?.name;
+    if !has_systemd() {
+        let mut command = Command::new(std::env::current_exe()?);
+        command.args(state_option(given)).args(["focus", "keep"]);
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        // SAFETY: setsid only cuts it loose from the terminal, and may be called here.
+        unsafe { command.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
+        command.spawn().context("starting it in the background")?;
+        let begun = Instant::now();
+        while !active(notes) {
+            ensure!(begun.elapsed() < Duration::from_secs(5), "it did not start. Try `whittle focus watch` to see why");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        say!("On, asking {desktop} which window is in use.");
+        return Ok(());
+    }
+    let known = || desktop::VARIABLES.iter().filter(|v| std::env::var_os(v).is_some());
     // Installed as a unit of its own, for every login.
     if systemctl(&["cat", UNIT]).is_ok() {
+        let names: Vec<&str> = known().copied().collect();
+        systemctl(&[&["import-environment"], names.as_slice()].concat())?;
         systemctl(&["start", UNIT])?;
-        say!("On.");
+        say!("On, asking {desktop} which window is in use.");
         return Ok(());
     }
     let me = std::env::current_exe()?;
@@ -119,19 +185,64 @@ fn on() -> Result<()> {
     let status = Command::new("systemd-run")
         .args(["--user", "--quiet", "--collect", "--expand-environment=no"])
         .arg(format!("--unit={UNIT}"))
-        .arg(format!("--setenv=NIRI_SOCKET={}", socket.display()))
+        // Without a value it takes the one from here.
+        .args(known().map(|name| format!("--setenv={name}")))
         .arg(format!("--property=ExecStopPost=\"{me}\" focus undo"))
         .args(["--", me, "focus", "watch"])
         .status()
         .context("starting systemd-run")?;
     ensure!(status.success(), "could not start the service");
-    say!("On until you log out. The program you are using now goes first.");
+    say!("On until you log out, asking {desktop} which window is in use.");
     say!("See what it does with `whittle focus status`, and stop it with `whittle focus off`.");
     Ok(())
 }
 
-fn active() -> bool {
-    systemctl(&["is-active", "--quiet", UNIT]).is_ok()
+fn active(notes: &Path) -> bool {
+    watcher(notes).is_some() || systemctl(&["is-active", "--quiet", UNIT]).is_ok()
+}
+
+/// Watches in a process of its own, and cleans up after it however it ends.
+fn keep(notes: &Path, given: Option<&Path>) -> Result<()> {
+    let me = std::env::current_exe()?;
+    let start = |what: &str| Command::new(&me).args(state_option(given)).args(["focus", what]).spawn();
+    let mut watching = start("watch")?;
+    let file = notes.join(WATCHER);
+    fs::write(&file, watching.id().to_string())?;
+    watching.wait()?;
+    let undone = start("undo")?.wait()?;
+    let _ = fs::remove_file(file);
+    ensure!(undone.success(), "could not put everything back");
+    Ok(())
+}
+
+/// Hands on the folder that was asked for.
+fn state_option(given: Option<&Path>) -> Vec<&std::ffi::OsStr> {
+    given.map_or(vec![], |dir| vec!["--state".as_ref(), dir.as_os_str()])
+}
+
+const WATCHER: &str = "whittle-focus.pid";
+
+/// The process that watches, if `keep` started one.
+fn watcher(notes: &Path) -> Option<u32> {
+    let pid = fs::read_to_string(notes.join(WATCHER)).ok()?.parse().ok()?;
+    // The number may since have gone to another.
+    let line = fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()?;
+    line.ends_with("focus\0watch\0").then_some(pid)
+}
+
+fn end(pid: u32, notes: &Path) -> Result<()> {
+    // SAFETY: takes only numbers.
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    let begun = Instant::now();
+    while notes.join(WATCHER).exists() {
+        ensure!(begun.elapsed() < Duration::from_secs(10), "it did not stop");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+fn name_of(pid: u32) -> String {
+    fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim().to_string()
 }
 
 fn systemctl(args: &[&str]) -> Result<String> {
@@ -160,6 +271,9 @@ impl Busy {
 /// Everything that has to be put back. Kept in a file, so that whoever cleans up knows.
 #[derive(Default, Serialize, Deserialize)]
 struct Changes {
+    /// What the program in use is called, only to show it.
+    #[serde(default)]
+    using: Vec<String>,
     /// Units that go first, with the share each had before.
     shares: BTreeMap<String, String>,
     /// What the kernel calls the mark on programs that share a core with no others.
@@ -183,12 +297,7 @@ struct Changes {
 }
 
 impl Changes {
-    /// From the folder given, or the one that is emptied when you log out.
-    fn load(dir: Option<&Path>) -> Result<Changes> {
-        let dir = match dir {
-            Some(dir) => dir.to_path_buf(),
-            None => std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?.into(),
-        };
+    fn load(dir: &Path) -> Result<Changes> {
         let path = dir.join("whittle-focus.json");
         let changes = match fs::read(&path) {
             Ok(text) => serde_json::from_slice(&text).with_context(|| format!("reading {}", path.display()))?,
@@ -200,7 +309,7 @@ impl Changes {
 
     fn save(&self) -> Result<()> {
         let nothing = self.shares.is_empty() && self.mark.is_none() && self.placed.is_empty();
-        if nothing && self.memory.is_empty() && !self.disk {
+        if nothing && self.memory.is_empty() && !self.disk && self.using.is_empty() {
             let _ = fs::remove_file(&self.path);
             return Ok(());
         }
@@ -381,6 +490,7 @@ impl Changes {
     }
 
     fn undo(&mut self) -> Result<()> {
+        self.using = vec![];
         let mut outcome = self.nobody_waits();
         outcome = outcome.and(self.mix_again(&all_cores()?));
         outcome = outcome.and(self.favour(&BTreeSet::new()));
@@ -388,7 +498,7 @@ impl Changes {
         for unit in self.memory.keys().cloned().collect::<Vec<_>>() {
             outcome = outcome.and(self.unprotect(&unit));
         }
-        outcome
+        outcome.and(self.save())
     }
 }
 
@@ -439,6 +549,48 @@ impl Cores {
         let differ = !fast.is_empty() && fast.len() < count;
         Ok(Cores { all, fast: cores::set(&fast), fast_ids: fast, count, differ })
     }
+}
+
+/// Gives running programs a unit of their own. systemd lets users do this with theirs.
+fn give_unit(slice: &str, pids: &[u32], name: &str) -> Result<()> {
+    use zbus::zvariant::Value;
+    let first = pids.first().context("it has ended")?;
+    let safe: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let unit = format!("app-whittle-{safe}-{first}.scope");
+    let properties: Vec<(&str, Value)> = vec![
+        ("PIDs", Value::from(pids.to_vec())),
+        ("Slice", Value::from(slice)),
+        ("Description", Value::from(name)),
+        ("CollectMode", Value::from("inactive-or-failed")),
+    ];
+    let others: Vec<(&str, Vec<(&str, Value)>)> = vec![];
+    // The way systemctl goes. systemd can drop off the message bus, and a question to it there
+    // is then never answered.
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
+    let mut socket = std::os::unix::net::UnixStream::connect(Path::new(&runtime).join("systemd/private"))?;
+    let call = zbus::Message::method_call("/org/freedesktop/systemd1", "StartTransientUnit")?
+        .interface("org.freedesktop.systemd1.Manager")?
+        .with_flags(zbus::message::Flags::NoReplyExpected)?
+        .build(&(unit.as_str(), "fail", properties, others))?;
+    // Who it is, the way D-Bus has it: the user's number in digits, as hex. zbus itself can't
+    // talk here, since it does not accept the name systemd answers with.
+    let user: String = unsafe { libc::getuid() }.to_string().bytes().map(|b| format!("{b:02x}")).collect();
+    socket.write_all(format!("\0AUTH EXTERNAL {user}\r\nBEGIN\r\n").as_bytes())?;
+    socket.write_all(call.data())?;
+    let begun = Instant::now();
+    while !group_of(*first).is_some_and(|group| group.ends_with(&unit)) {
+        ensure!(begun.elapsed() < Duration::from_secs(1), "systemd did not move it");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+/// The control group a process is in.
+fn group_of(pid: u32) -> Option<PathBuf> {
+    let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    // On systems that still have the older kind there are more lines.
+    let path = text.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    Some(Path::new("/sys/fs/cgroup").join(path))
 }
 
 /// Moves the threads that are placed exactly so. Any placed otherwise had a reason.
@@ -513,9 +665,8 @@ fn disk_share(before: &HashMap<String, u64>, now: &HashMap<String, u64>, seconds
 struct Disk(HashMap<u32, u64>);
 
 impl Disk {
-    /// Those that used the disk a lot since the last look, out of the programs in the
-    /// slice, except in these units.
-    fn heavy(&mut self, root: &Path, except: &BTreeSet<String>) -> Vec<u32> {
+    /// Those that used the disk a lot since the last look, except these.
+    fn heavy(&mut self, except: impl Fn(u32) -> bool) -> Vec<u32> {
         let mut now = HashMap::new();
         for pid in processes().into_keys() {
             // Fails for other users' processes. What a child used counts for its parent once
@@ -531,7 +682,7 @@ impl Disk {
         self.0
             .iter()
             .filter_map(much)
-            .filter(|pid| program_of(root, *pid).is_some_and(|unit| !except.contains(&unit)))
+            .filter(|pid| !except(*pid))
             .collect()
     }
 }
@@ -570,8 +721,17 @@ fn set(unit: &str, property: &str, value: &str) -> Result<()> {
 }
 
 fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
-    let socket = socket()?;
-    let root = folder_of(slice)?;
+    let desktop = Desktop::find()?;
+    println!("Asking {} which window is in use", desktop.name);
+    // Where the programs are that can be given a share. None can without systemd.
+    let managed = has_systemd();
+    let root = match managed {
+        true => {
+            systemctl(&["start", "--", slice])?;
+            folder_of(slice)?
+        }
+        false => PathBuf::from("/nowhere"),
+    };
     let cores = Cores::read(history)?;
     // SAFETY: only asks for a number.
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
@@ -581,32 +741,39 @@ fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
     // Leaves some for the rest of the session, such as the desktop itself.
     changes.protect = allowed_memory(&root) / 5 * 4;
     // Everything above the program has to be protected as well for it to count.
-    changes.protect(slice, &root)?;
+    if changes.protect > 0 {
+        changes.protect(slice, &root)?;
+    }
     changes.slice = root.clone();
     if let Some(me) = program_of(&root, std::process::id()) {
         // Or this would be swapped out when it is needed. Ends with the service.
         let _ = fs::write(root.join(me).join("memory.min"), changes.protect.to_string());
     }
 
-    let mut events = subscribe(&socket)?;
-    let mut sound = Sound { root: root.clone(), programs: BTreeSet::new(), asked: None };
+    let news = desktop.follow();
+    let mut sound = Sound { root: root.clone(), pids: BTreeSet::new(), asked: None };
     let (mut others, mut itself, mut disk) = (Busy::default(), Busy::default(), Busy::default());
     let (mut uses, mut worked) = (Disk::default(), disk_work());
     let mut apart = true; // Until the kernel says it cannot.
-    let mut front = Front::new(&root, in_use(&socket)?);
+    let mut front = Front::default();
+    let mut session = Session::default();
     let (mut looked, mut before) = (Instant::now(), total_time()?);
-    changes.favour(&front.units)?;
-    println!("Watching {}", root.display());
     loop {
         let tick = if others.now || itself.now || disk.now { LOOK } else { TICK };
-        if changed(&mut events, tick.saturating_sub(looked.elapsed()))? {
-            let now = in_use(&socket)?;
+        if let Some(now) = latest(&news, tick.saturating_sub(looked.elapsed()))? {
             // Most changes are only to a title. No window at all means a menu or an empty
             // screen, and says nothing about what is wanted next.
-            if now.is_some() && now != front.window {
+            if !now.is_empty() && now != front.window {
                 front = Front::new(&root, now);
+                if managed && !front.pids.is_empty() && front.units.is_empty() {
+                    front.move_out(&root, slice);
+                }
                 itself = Busy::default();
-                if front.units.is_empty() {
+                let mut using: Vec<String> = front.pids.iter().map(|pid| name_of(*pid)).collect();
+                using.dedup();
+                changes.using = using;
+                changes.save()?;
+                if front.pids.is_empty() {
                     // It could be any of them.
                     changes.nobody_waits()?;
                 }
@@ -644,10 +811,16 @@ fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
         if others.now != was.0 {
             println!("{}", if others.now { "Others are busy: nothing shares a core with it" } else { "Others are calm" });
         }
-        if front.pid.is_some() && (others.now || itself.now || disk.now) {
+        if !front.pids.is_empty() && (others.now || itself.now || disk.now) {
             // It may have started programs since, and others may have begun to play.
             front.find_units(&root);
-            changes.favour(&front.units.union(sound.programs()).cloned().collect())?;
+            if managed && others.now {
+                if front.crowded {
+                    front.move_out(&root, slice);
+                }
+                session.move_busy(&front, slice);
+            }
+            changes.favour(&front.units.union(&sound.programs()).cloned().collect())?;
         }
         if others.now {
             separate(&mut changes, &front, &cores, !itself.now, &mut apart)?;
@@ -655,15 +828,19 @@ fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
             changes.mix_again(&cores.all)?;
             changes.favour(&front.units)?;
         }
-        if disk.now && !front.units.is_empty() {
+        if disk.now && !front.pids.is_empty() {
             if !was_waiting {
                 println!("The disk is busy: others that use it a lot wait their turn");
             }
-            let first = front.units.union(sound.programs()).cloned().collect::<BTreeSet<_>>();
-            changes.wait_for_disk(&uses.heavy(&root, &first))?;
+            let units: BTreeSet<String> = front.units.union(&sound.programs()).cloned().collect();
+            let goes_first = |pid: u32| {
+                front.family.contains(&pid)
+                    || sound.pids.contains(&pid)
+                    || program_of(&root, pid).is_some_and(|unit| units.contains(&unit))
+            };
+            changes.wait_for_disk(&uses.heavy(goes_first))?;
             // One that waits may have begun to play.
-            let goes_first = |pid: &u32| program_of(&root, *pid).is_some_and(|unit| first.contains(&unit));
-            changes.stop_waiting(uses.0.keys().copied().filter(goes_first));
+            changes.stop_waiting(uses.0.keys().copied().filter(|pid| goes_first(*pid)));
         } else if was_waiting && !disk.now {
             println!("The disk is calm");
             changes.nobody_waits()?;
@@ -672,11 +849,24 @@ fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
     }
 }
 
+/// The last thing the desktop said, if it says anything before the time is up.
+fn latest(news: &std::sync::mpsc::Receiver<Result<Window>>, wait: Duration) -> Result<Option<Window>> {
+    let mut last = match news.recv_timeout(wait) {
+        Ok(window) => window?,
+        Err(RecvTimeoutError::Timeout) => return Ok(None),
+        Err(RecvTimeoutError::Disconnected) => anyhow::bail!("the desktop has gone"),
+    };
+    while let Ok(newer) = news.try_recv() {
+        last = newer?;
+    }
+    Ok(Some(last))
+}
+
 /// Keeps others off the cores the program in use runs on. `few` says that it needs no more
 /// than the fast ones.
 fn separate(changes: &mut Changes, front: &Front, cores: &Cores, few: bool, apart: &mut bool) -> Result<()> {
-    if front.units.is_empty() {
-        return Ok(());
+    if front.units.is_empty() || front.crowded {
+        return changes.mix_again(&cores.all);
     }
     if *apart {
         if let Err(e) = changes.keep_apart(&front.family) {
@@ -702,22 +892,27 @@ fn total_time() -> Result<u64> {
 /// their own, and a build running there is what you are watching.
 #[derive(Default)]
 struct Front {
-    window: Option<u32>,
+    window: Window,
     /// None as well if there is no telling whose window it is.
-    pid: Option<u32>,
+    pids: Vec<u32>,
     family: BTreeSet<u32>,
     units: BTreeSet<String>,
     time: u64,
     looks: u32,
+    /// Something else in its unit is busy, so a share for the unit would favour that as well.
+    crowded: bool,
+    /// Processor time of everything else in its units at the last look.
+    beside: HashMap<u32, u64>,
+    /// It cannot have a unit of its own.
+    stuck: bool,
 }
 
 impl Front {
-    fn new(root: &Path, window: Option<u32>) -> Front {
+    fn new(root: &Path, window: Window) -> Front {
         // Stands in for every X11 program, and there is no telling which one is in use.
-        let known = window.filter(|pid| {
-            !fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name.starts_with("xwayland"))
-        });
-        let mut front = Front { window, pid: known, ..Front::default() };
+        let known = |pid: &u32| !name_of(*pid).to_lowercase().starts_with("xwayland");
+        let pids = window.iter().copied().filter(known).collect();
+        let mut front = Front { window, pids, ..Front::default() };
         front.look();
         front.find_units(root);
         front
@@ -727,11 +922,53 @@ impl Front {
     /// What a child used counts for its parent once it ends, so nothing is lost.
     fn look(&mut self) -> u64 {
         self.looks = 0;
-        let Some(pid) = self.pid else { return 0 };
+        if self.pids.is_empty() {
+            return 0;
+        }
         let all = processes();
-        self.family = family(&all, pid);
+        self.family = family(&all, &self.pids);
+        let beside: HashMap<u32, u64> = match self.units.is_empty() {
+            true => HashMap::new(),
+            false => {
+                let groups: BTreeSet<PathBuf> = self.pids.iter().filter_map(|pid| group_of(*pid)).collect();
+                all.iter()
+                    .filter(|(pid, _)| !self.family.contains(pid))
+                    .filter(|(pid, _)| group_of(**pid).is_some_and(|group| groups.contains(&group)))
+                    .map(|(pid, process)| (*pid, process.time))
+                    .collect()
+            }
+        };
+        let used = |(pid, now): (&u32, &u64)| now.saturating_sub(*self.beside.get(pid).unwrap_or(now));
+        self.crowded = beside.iter().map(used).sum::<u64>() >= BUSY_TICKS;
+        self.beside = beside;
         let time: u64 = self.family.iter().filter_map(|pid| all.get(pid)).map(|p| p.time).sum();
         time.saturating_sub(std::mem::replace(&mut self.time, time))
+    }
+
+    /// Into a unit of its own, with everything it started that is in the same one.
+    fn move_out(&mut self, root: &Path, slice: &str) {
+        for pid in self.pids.clone() {
+            let group = group_of(pid);
+            let pids = same_group(&processes(), pid);
+            // A service ends when its main process leaves.
+            let main = group.as_deref().and_then(|g| g.file_name()?.to_str()).filter(|unit| unit.ends_with(".service"));
+            let main = main.and_then(|unit| systemctl(&["show", "--property=MainPID", "--value", "--", unit]).ok());
+            let is_main = main.and_then(|m| m.parse().ok()).is_some_and(|m: u32| pids.contains(&m));
+            if self.stuck || is_main {
+                self.stuck = true;
+                continue;
+            }
+            match give_unit(slice, &pids, &name_of(pid)) {
+                Ok(()) => println!("Gave {} a unit of its own", name_of(pid)),
+                Err(e) => {
+                    println!("Could not give {} a unit of its own: {e:#}", name_of(pid));
+                    self.stuck = true;
+                }
+            }
+        }
+        self.crowded = self.stuck && self.crowded;
+        self.beside = HashMap::new();
+        self.find_units(root);
     }
 
     fn find_units(&mut self, root: &Path) {
@@ -739,13 +976,99 @@ impl Front {
     }
 }
 
-struct Process {
-    parent: u32,
+/// A process and everything it started that is still in the same control group.
+fn same_group(all: &HashMap<u32, Process>, pid: u32) -> Vec<u32> {
+    let group = group_of(pid);
+    let with_it = family(all, &[pid]).into_iter().filter(|p| *p != pid && group_of(*p) == group);
+    std::iter::once(pid).chain(with_it).collect()
+}
+
+/// Processor time between two looks that makes something busy. There are 100 ticks a second on
+/// nearly every machine, and a second between looks while it matters: a fifth of one core.
+const BUSY_TICKS: u64 = 20;
+
+/// What every window depends on, so not to be put behind the program in use.
+const SHARED: &[&str] = &[
+    "Xorg", "X", "Xwayland", "picom", "compton", "xcompmgr", "pipewire", "pipewire-pulse", "wireplumber",
+    "pulseaudio", "jackd", "xfwm4", "marco", "metacity", "muffin", "cinnamon", "mutter", "gnome-shell", "compiz",
+    "kwin_x11", "kwin_wayland", "openbox", "fluxbox", "blackbox", "icewm", "i3", "bspwm", "awesome", "dwm", "qtile",
+    "herbstluftwm", "xmonad", "spectrwm", "jwm", "enlightenment", "lxqt-panel", "xfce4-panel", "xfdesktop",
+];
+
+/// The login session, where some desktops leave every program. Only root can set its share
+/// against that of the user's units, so a job in it would get as much as all of them together.
+/// What is busy there gets a unit of its own too.
+#[derive(Default)]
+struct Session {
+    group: Option<PathBuf>,
+    before: HashMap<u32, u64>,
+    stuck: BTreeSet<u32>,
+}
+
+impl Session {
+    fn move_busy(&mut self, front: &Front, slice: &str) {
+        let all = processes();
+        let above: BTreeSet<u32> = front.pids.iter().flat_map(|pid| ancestors(&all, *pid)).collect();
+        let is_session = |group: &PathBuf| {
+            let name = group.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name.starts_with("session-") && name.ends_with(".scope")
+        };
+        // The program in use has left it by now, but not what started it.
+        if let Some(group) = above.iter().filter_map(|pid| group_of(*pid)).find(is_session) {
+            self.group = Some(group);
+        }
+        let Some(session) = &self.group else { return };
+        let inside: HashMap<u32, u64> = all
+            .iter()
+            .filter(|(pid, _)| group_of(**pid).as_ref() == Some(session))
+            .map(|(pid, process)| (*pid, process.time))
+            .collect();
+        let busy = |(pid, now): (&u32, &u64)| {
+            self.before.get(pid).is_some_and(|before| now.saturating_sub(*before) >= BUSY_TICKS).then_some(*pid)
+        };
+        let tops: BTreeSet<u32> = inside.iter().filter_map(busy).map(|pid| top_of(&all, pid, &inside, &above)).collect();
+        for top in tops {
+            let pids = same_group(&all, top);
+            let shared = |pid: &u32| SHARED.contains(&name_of(*pid).as_str());
+            if above.contains(&top) || self.stuck.contains(&top) || pids.iter().any(|p| front.family.contains(p) || shared(p)) {
+                continue;
+            }
+            match give_unit(slice, &pids, &name_of(top)) {
+                Ok(()) => println!("Gave {}, which is busy, a unit of its own", name_of(top)),
+                Err(e) => {
+                    println!("Could not give {} a unit of its own: {e:#}", name_of(top));
+                    self.stuck.insert(top);
+                }
+            }
+        }
+        self.before = inside;
+    }
+}
+
+fn ancestors(all: &HashMap<u32, Process>, pid: u32) -> Vec<u32> {
+    let mut above = vec![];
+    let mut at = pid;
+    while let Some(process) = all.get(&at).filter(|p| p.parent > 1 && !above.contains(&p.parent)) {
+        at = process.parent;
+        above.push(at);
+    }
+    above
+}
+
+/// The whole program a process is part of: the furthest up in the session that did not also
+/// start the program in use, as the desktop did.
+fn top_of(all: &HashMap<u32, Process>, pid: u32, inside: &HashMap<u32, u64>, above: &BTreeSet<u32>) -> u32 {
+    let up = ancestors(all, pid);
+    up.into_iter().take_while(|p| inside.contains_key(p) && !above.contains(p)).last().unwrap_or(pid)
+}
+
+pub struct Process {
+    pub parent: u32,
     /// Used by it and by the children it has seen end, in ticks.
     time: u64,
 }
 
-fn processes() -> HashMap<u32, Process> {
+pub fn processes() -> HashMap<u32, Process> {
     let mut all = HashMap::new();
     for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
         let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else { continue };
@@ -760,13 +1083,13 @@ fn processes() -> HashMap<u32, Process> {
     all
 }
 
-/// A process and everything it started that is still running.
-fn family(all: &HashMap<u32, Process>, pid: u32) -> BTreeSet<u32> {
+/// These and everything they started that is still running.
+fn family(all: &HashMap<u32, Process>, of: &[u32]) -> BTreeSet<u32> {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     for (child, process) in all {
         children.entry(process.parent).or_default().push(*child);
     }
-    let (mut todo, mut found) = (vec![pid], BTreeSet::new());
+    let (mut todo, mut found) = (of.to_vec(), BTreeSet::new());
     while let Some(pid) = todo.pop() {
         if found.insert(pid) {
             todo.extend(children.remove(&pid).unwrap_or_default());
@@ -777,8 +1100,7 @@ fn family(all: &HashMap<u32, Process>, pid: u32) -> BTreeSet<u32> {
 
 /// Which program in the slice a process belongs to.
 fn program_of(root: &Path, pid: u32) -> Option<String> {
-    let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-    let path = Path::new("/sys/fs/cgroup").join(text.trim().strip_prefix("0::/")?);
+    let path = group_of(pid)?;
     let first = path.strip_prefix(root).ok()?.components().next()?;
     first.as_os_str().to_str().map(String::from)
 }
@@ -786,22 +1108,21 @@ fn program_of(root: &Path, pid: u32) -> Option<String> {
 /// Programs playing or recording sound.
 struct Sound {
     root: PathBuf,
-    programs: BTreeSet<String>,
+    pids: BTreeSet<u32>,
     asked: Option<Instant>,
 }
 
 impl Sound {
     /// Asks PipeWire, though not every time: it takes some work to answer.
-    fn programs(&mut self) -> &BTreeSet<String> {
+    fn programs(&mut self) -> BTreeSet<String> {
         if self.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(4)) {
             self.asked = Some(Instant::now());
             let out = Command::new("pw-dump").stderr(Stdio::null()).output();
             let all: Vec<Value> =
                 out.ok().and_then(|o| serde_json::from_slice(&o.stdout).ok()).unwrap_or_default();
-            self.programs =
-                sound_processes(&all).into_iter().filter_map(|pid| program_of(&self.root, pid)).collect();
+            self.pids = sound_processes(&all);
         }
-        &self.programs
+        self.pids.iter().filter_map(|pid| program_of(&self.root, *pid)).collect()
     }
 }
 
@@ -822,59 +1143,6 @@ fn sound_processes(all: &[Value]) -> BTreeSet<u32> {
             })
         })
         .collect()
-}
-
-fn socket() -> Result<PathBuf> {
-    match std::env::var_os("NIRI_SOCKET") {
-        Some(path) => Ok(path.into()),
-        None => bail!(
-            "only the niri desktop is supported so far. Others need their own way to tell which window is in use"
-        ),
-    }
-}
-
-fn connect(socket: &Path, request: &str) -> Result<BufReader<UnixStream>> {
-    let mut stream = UnixStream::connect(socket).context("connecting to niri")?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.write_all(format!("\"{request}\"\n").as_bytes())?;
-    Ok(BufReader::new(stream))
-}
-
-/// The process behind the window in use, if there is one.
-fn in_use(socket: &Path) -> Result<Option<u32>> {
-    let mut line = String::new();
-    connect(socket, "FocusedWindow")?.read_line(&mut line).context("asking niri")?;
-    let answer: Value = serde_json::from_str(&line).context("niri gave an unknown answer")?;
-    ensure!(answer.get("Ok").is_some(), "niri answered {}", line.trim());
-    Ok(answer["Ok"]["FocusedWindow"]["pid"].as_u64().and_then(|p| u32::try_from(p).ok()))
-}
-
-/// A connection on which niri says something whenever something changes.
-fn subscribe(socket: &Path) -> Result<UnixStream> {
-    let stream = connect(socket, "EventStream")?.into_inner();
-    stream.set_nonblocking(true)?;
-    Ok(stream)
-}
-
-/// Waits for a change, or until the time is up. What changed does not matter: niri is
-/// asked again, which cannot get out of step.
-fn changed(events: &mut UnixStream, wait: Duration) -> Result<bool> {
-    let mut poll = libc::pollfd { fd: events.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-    // SAFETY: one valid entry, and the count says one.
-    let ready = unsafe { libc::poll(&mut poll, 1, wait.as_millis() as libc::c_int + 1) };
-    if ready <= 0 {
-        return Ok(false);
-    }
-    let (mut buf, mut any) = ([0; 4096], false);
-    loop {
-        match events.read(&mut buf) {
-            Ok(0) => bail!("niri has gone"),
-            Ok(_) => any = true,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(any),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e).context("listening to niri"),
-        }
-    }
 }
 
 /// A unit's name without systemd's escapes, such as `\x2d` for a dash.
@@ -917,19 +1185,34 @@ mod tests {
         let all = [(1, 0), (5, 1), (6, 5), (7, 6), (8, 1)]
             .map(|(pid, parent)| (pid, Process { parent, time: 0 }))
             .into();
-        assert_eq!(family(&all, 5), BTreeSet::from([5, 6, 7]));
-        assert_eq!(family(&all, 99), BTreeSet::from([99]));
+        assert_eq!(family(&all, &[5]), BTreeSet::from([5, 6, 7]));
+        assert_eq!(family(&all, &[99]), BTreeSet::from([99]));
+    }
+
+    #[test]
+    fn a_program_ends_where_the_desktop_begins() {
+        // 10 is the desktop, 20 a terminal with a shell and a build, 30 the program in use.
+        let parents = [(10, 1), (20, 10), (21, 20), (22, 21), (30, 10), (40, 1)];
+        let all: HashMap<u32, Process> = parents.map(|(pid, parent)| (pid, Process { parent, time: 0 })).into();
+        let mut inside: HashMap<u32, u64> = parents.map(|(pid, _)| (pid, 0)).into();
+        let above: BTreeSet<u32> = ancestors(&all, 30).into_iter().collect();
+        assert_eq!(above, BTreeSet::from([10]));
+        assert_eq!(top_of(&all, 22, &inside, &above), 20);
+        assert_eq!(top_of(&all, 40, &inside, &above), 40);
+        // The terminal has a unit of its own already.
+        inside.remove(&20);
+        assert_eq!(top_of(&all, 22, &inside, &above), 21);
     }
 
     #[test]
     fn notes_survive_and_vanish_when_empty() {
         let dir = std::env::temp_dir().join(format!("whittle-focus-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let mut c = Changes::load(Some(&dir)).unwrap();
+        let mut c = Changes::load(&dir).unwrap();
         c.shares.insert("a.scope".into(), "300".into());
         c.mark = Some(u64::MAX);
         c.save().unwrap();
-        let mut again = Changes::load(Some(&dir)).unwrap();
+        let mut again = Changes::load(&dir).unwrap();
         assert_eq!((again.shares["a.scope"].as_str(), again.mark, again.placed.len()), ("300", Some(u64::MAX), 0));
         (again.shares, again.mark) = (BTreeMap::new(), None);
         again.save().unwrap();

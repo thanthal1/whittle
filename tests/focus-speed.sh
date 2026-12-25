@@ -22,7 +22,10 @@
 # test's own, in a slice of their own, and the desktop is a stand-in.
 #
 # Usage: tests/focus-speed.sh [compile|compress] [rounds] [setup...]
-# Each setup takes about a quarter of a minute a round.
+# Each setup takes about a quarter of a minute a round. With ONE=1 both are in one unit, as on
+# desktops that start everything in one, and with ONE=session both are in a login session of
+# their own, as on desktops that leave systemd out of it, which takes sudo. Only for the setups
+# `off` and `whittle`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 job=${1:-compress}
@@ -108,11 +111,26 @@ one() {
         *) echo "No such setup: $1" >&2; exit 1 ;;
     esac
     begun=$(date +%s%N)
-    start wt-build --working-directory="$PWD" --setenv=PATH="$PATH" "${behind[@]}" "${work[@]}"
-    build=$(pid wt-build)
-    start wt-window --property=StandardOutput="file:$lab/frames" "${front[@]}" "$whittle" bench frames "${alone[@]}" "$build"
-    pid wt-window >"$lab/focused.new"; mv "$lab/focused.new" "$lab/focused"
-    if [ -n "${SHOW:-}" ]; then sleep 3.5; show; systemctl --user stop wt-build; fi
+    if [ -n "${ONE:-}" ]; then
+        rm -f "$lab/build" "$lab/window"
+        local all=(--working-directory="$PWD" --setenv=PATH="$PATH" bash -c 'lab=$1 whittle=$2; shift 2
+            "$@" & echo $! >"$lab/build"
+            "$whittle" bench frames $! >"$lab/frames" & echo $! >"$lab/window"; wait' all "$lab" "$whittle" "${work[@]}")
+        if [ "$ONE" = session ]; then
+            sudo systemd-run --quiet --collect --unit=wt-session --uid="$(id -u)" --property=PAMName=login "${all[@]}"
+        else start wt-all "${all[@]}"; fi
+        until [ -s "$lab/window" ]; do sleep 0.02; done
+        build=$(cat "$lab/build")
+        cp "$lab/window" "$lab/focused.new"
+    else
+        start wt-build --working-directory="$PWD" --setenv=PATH="$PATH" "${behind[@]}" "${work[@]}"
+        build=$(pid wt-build)
+        start wt-window --property=StandardOutput="file:$lab/frames" "${front[@]}" "$whittle" bench frames "${alone[@]}" "$build"
+        pid wt-window >"$lab/focused.new"
+    fi
+    mv "$lab/focused.new" "$lab/focused"
+    if [ -n "${SHOW:-}" ] && [ -n "${ONE:-}" ]; then sleep 3; cat "/proc/$(cat "$lab/window")/cgroup" "/proc/$build/cgroup"; fi
+    if [ -n "${SHOW:-}" ] && [ -z "${ONE:-}" ]; then sleep 3.5; show; systemctl --user stop wt-build; fi
     while [ -d "/proc/$build" ]; do sleep 0.05; done
     local took=$((($(date +%s%N) - begun) / 10000000))
     sleep 0.3

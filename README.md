@@ -2,8 +2,9 @@
 
 whittle learns how a Linux machine uses its kernel, then fits the kernel to it.
 
-**This is an early version. It records, advises and measures, and changes nothing unless
-you turn on `whittle focus` or run `whittle quiet`, which both undo themselves.** Memory tuning and blocking unused modules are planned in
+**This is an early version. It records, advises and measures, and changes nothing until you
+ask it to:** with `whittle focus` or `whittle quiet`, which undo themselves, or with
+`whittle harden`, which stays until you turn it off. Applying memory settings is planned in
 [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Try it
@@ -29,6 +30,7 @@ sent anywhere.
 | `whittle cores` | Shows how fast each core proves to be, how often heat slows it, and what it does |
 | `whittle tune` | Suggests processor, memory and swap settings to try, and why. Changes nothing |
 | `whittle focus on` | Keeps the program you are using smooth while others work. See below |
+| `whittle harden on` | Refuses to load modules that were never needed, for security. Off unless configured. See below |
 | `whittle backtest` | Replays the past: what would blocking have broken, had it started after a week? |
 
 ## Record on a schedule
@@ -39,6 +41,12 @@ This user timer records every 15 minutes while you are logged in:
 install -Dm644 -t ~/.config/systemd/user systemd/whittle-record.*
 systemctl --user daemon-reload
 systemctl --user enable --now whittle-record.timer
+```
+
+Without systemd, add this line with `crontab -e` instead:
+
+```
+*/15 * * * * $HOME/.local/bin/whittle record
 ```
 
 A module that is loaded and unloaded again between two samples is missed.
@@ -107,17 +115,90 @@ Then restart. To take it back, delete those three files.
   watching. Programs playing or recording sound get the same share.
 - **Undone** when it stops for any reason, even if it is killed. Only protecting memory needs
   root, and only once.
-- **Only on the niri desktop so far.** It has to know which window is in use.
-- **Some desktops start every program in one group,** and then those share the bigger share
-  too. The rest still works.
 
-To have it on whenever you log in:
+### On which desktops
+
+It has to know which window is in use, and each desktop has its own way to tell. Tested by
+opening and closing windows on the real thing, without a screen (`tests/desktops.sh`):
+
+| Desktop | Tested with |
+|---|---|
+| niri | in daily use |
+| Sway, Hyprland | the same |
+| KDE Plasma | KWin on Wayland |
+| GNOME | GNOME Shell 51. Run `whittle focus gnome` once, then log out and in: it needs an extension |
+| COSMIC, labwc, Wayfire | the same |
+| Xfce, MATE, Cinnamon, i3, Openbox | their window managers on X11: xfwm4, marco, muffin, i3, openbox |
+
+Others should work if they are on X11 with a usual window manager, or on Wayland with a
+protocol for taskbars. Where nothing works, `whittle focus on` says what it tried.
+
+- **Many lighter desktops run every program in the login session itself.** There whittle
+  gives the program in use a systemd unit of its own, and busy ones too, as GNOME and KDE
+  do for all. In such a session late frames went from 89% to 1%, and the job took 6%
+  longer. Those programs then end when you log out, even if started with `nohup`, unless
+  you have run `loginctl enable-linger`.
+- **Without systemd** only the disk part works.
+
+### At every login
 
 ```bash
 install -Dm644 -t ~/.config/systemd/user systemd/whittle-focus.service
 systemctl --user daemon-reload
 systemctl --user enable --now whittle-focus
 ```
+
+That is for desktops that tell systemd when they have started, such as GNOME, KDE and niri.
+If it isn't on after you log in again, use this instead, which Xfce, MATE, Cinnamon and most
+others heed:
+
+```bash
+systemctl --user disable whittle-focus
+install -Dm644 -t ~/.config/autostart systemd/whittle-focus.desktop
+```
+
+On plain window managers, put `~/.local/bin/whittle focus on` in their startup file.
+
+## Refuse modules this machine never needed
+
+This is for security, not speed. Linux loads many modules just because a program asks, and
+rarely used ones are a common source of security holes. It is off until you choose how much
+to block, in `~/.config/whittle/config.toml`:
+
+```toml
+harden = "software"
+```
+
+| | Blocks | New hardware |
+|---|---|---|
+| `"software"` | What any program could have loaded by asking, such as old network protocols and filesystems | Works |
+| `"all"` | Drivers for hardware never seen here too | Stays off until you allow its driver |
+
+```bash
+whittle harden on --print           # show the rules, change nothing
+whittle harden on --until-restart   # try it
+whittle harden on                   # keep it
+whittle harden status               # what is blocked, and what was refused since startup
+whittle harden allow sctp           # let one load again
+whittle harden off
+```
+
+- It waits until 14 days have been recorded, 5 of them with nothing new, unless given
+  `--now`. What is loaded now, protected or needed by either stays allowed.
+- **If something stops working,** `whittle harden status` names what was refused. If the
+  machine won't start properly, add `whittle=off` to the kernel's command line in the boot
+  menu, and nothing is blocked for that start.
+- It covers the kernels that are installed. Run `whittle harden on` again after installing a
+  new one, to block what is new in it.
+- It is one file, `/etc/modprobe.d/whittle.conf`, and asks for root through sudo, doas or
+  run0. On NixOS and others where `/etc` can't be written, put what `--print` shows in your
+  configuration.
+- **It does not stop root,** who can load any module file directly. To rule that out as
+  well, look at the kernel's `modules_disabled` and lockdown settings.
+- Modules already loaded stay loaded.
+
+On an Arch laptop with 12 cores `"software"` blocks 368 modules and `"all"` about 5,600.
+Starting up took no longer in a virtual machine, though each `modprobe` takes 5 to 12 ms more.
 
 ## Measure a change
 
@@ -195,6 +276,7 @@ keep = ["sctp", "snd_usb*"]  # never propose blocking these
 block = ["firewire*"]        # propose blocking these even if used
 learn_days = 14              # days to record before a plan counts as ready
 quiet_days = 5               # of those, days at the end with nothing new
+harden = "software"          # let `whittle harden on` block these. Or "all"
 ```
 
 `block` never removes something a kept module depends on. Storage, common
@@ -205,4 +287,4 @@ are protected by [data/protected.toml](data/protected.toml).
 
 Blocking modules makes less kernel code reachable by an attacker. It does not make a
 machine faster, because a module that isn't loaded costs nothing. Speed is the job of
-the later stages, mostly on machines that run short of memory.
+`focus` and of memory tuning, mostly on machines that are busy or run short of memory.

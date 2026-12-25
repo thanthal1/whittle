@@ -1,0 +1,7 @@
+{
+  "uuid": "focus@whittle",
+  "name": "whittle focus",
+  "description": "Tells whittle which window is in use, so that it can keep that program smooth. It sends the number of its process, to a program of yours on this computer, and nothing else.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "url": "https://github.com/thanthal1/whittle"
+}

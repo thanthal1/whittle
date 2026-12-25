@@ -6,6 +6,8 @@ After=graphical-session.target
 [Service]
 ExecStart=%h/.local/bin/whittle focus watch
 ExecStopPost=%h/.local/bin/whittle focus undo
+Restart=on-failure
+RestartSec=5
 
 [Install]
 WantedBy=graphical-session.target

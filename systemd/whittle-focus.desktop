@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=whittle focus
+Comment=Keep the program in use smooth while others work
+Exec=sh -c "exec ~/.local/bin/whittle focus on"
+NoDisplay=true

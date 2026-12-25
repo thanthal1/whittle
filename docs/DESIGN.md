@@ -17,7 +17,7 @@ Each stage has a question that decides whether the next one is worth building.
 |---|---|---|---|
 | 1 | Record, catalog, plan | Does the set of modules in use settle within weeks? | Built, collecting data |
 | 2 | Benchmarks | Can it detect a known change, such as zram on or off? | Yes for large changes. Small ones need a quiet machine |
-| 3 | Memory and disk tuning, with undo | Does it clearly help a 4 GB machine over its distribution's defaults? | |
+| 3 | Memory and disk tuning, with undo | Does it clearly help a 4 GB machine over its distribution's defaults? | `tune` suggests. Applying and undoing are next |
 | 4 | Block and restore modules | Is a wrongly blocked module restored without the user noticing? | |
 | 5 | Choose a `sched_ext` scheduler | Does any beat the default on this machine? | |
 | 6 | Kernel built from the machine's own AutoFDO profile | Does a manual trial gain at least 3% on real work? | |
@@ -48,7 +48,7 @@ That bounds its size, and `backtest` can rebuild what was known on any earlier d
   brief bursts from other programs, and also hides stalls that hit fewer than half the
   slices.
 
-`tests/vm/zram.sh` is the test of the question above, in two small virtual machines.
+`tests/vm/swap.sh` is the test of the question above, in two small virtual machines.
 On 2026-12-24, with four rounds:
 
 | Compared | Change | Verdict |
@@ -121,6 +121,25 @@ The multi-generational LRU can kill a program when the memory used in the last
 CachyOS kernel tested, and it killed the memory job with plenty of swap free. On a
 machine short of memory that means programs closing instead of the desktop freezing.
 Stage 3 should treat it as a choice for the user, not a number to optimise.
+
+## Stage 3: what `tune` suggests
+
+A suggestion is "likely to help" only if a test here backs it or a major distribution
+ships it to everyone. The rest are "worth a try", or a choice for the user.
+
+Measured with `tests/vm/swap.sh` on 2026-12-24 (640 MiB machines, five rounds):
+
+| Change, with memory full | Time per memory access | So |
+|---|---|---|
+| zswap off, when swap is zram | -28% (-37% to -18%) | Suggested |
+| `vm.page-cluster` 3 to 0, with zram | -1.8% (-4.8% to +1.4%) | Dropped, though often advised |
+
+Not measured yet:
+
+- `vm.swappiness`. It trades programs' memory for cached files, and the memory job uses no
+  files, so it needs a job that uses both.
+- lz4 against zstd, the zram size, and `vm.dirty_bytes`.
+- Any of this on a real machine with 4 GB or less.
 
 ## Stage 4: blocking
 

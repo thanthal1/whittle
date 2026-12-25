@@ -109,6 +109,38 @@ fn config_decides_but_never_breaks_a_kept_module() {
 }
 
 #[test]
+fn suggests_from_what_the_machine_says() {
+    let m = Machine::new("tune");
+    // 4 GB, a hard disk, and zram with zswap in front of it.
+    m.write("proc/meminfo", "MemTotal:        3900000 kB\nMemAvailable: 1000000 kB\n");
+    m.write("proc/swaps", "Filename Type Size Used Priority\n/dev/zram0 partition 2000000 500000 100\n");
+    m.write("sys/block/zram0/comp_algorithm", "lzo-rle lz4 [zstd] 842\n");
+    m.write("sys/block/zram0/mm_stat", "300000000 100000000 110000000 0 0 0 0 0 0\n");
+    m.write("sys/module/zswap/parameters/enabled", "Y\n");
+    m.write("sys/kernel/mm/lru_gen/min_ttl_ms", "0\n");
+    m.write("proc/sys/vm/swappiness", "60\n");
+    m.write("proc/sys/vm/dirty_bytes", "0\n");
+    m.write("proc/sys/vm/dirty_ratio", "20\n");
+    m.write("proc/mounts", "proc /proc proc rw 0 0\n/dev/sda2 / ext4 rw 0 0\n");
+    m.write("sys/devices/sda/queue/rotational", "1\n");
+    m.write("sys/devices/sda/sda2/partition", "2\n");
+    fs::create_dir_all(m.0.join("sys/class/block")).unwrap();
+    std::os::unix::fs::symlink("../../devices/sda/sda2", m.0.join("sys/class/block/sda2")).unwrap();
+
+    let found: serde_json::Value = serde_json::from_str(&m.run(&["tune", "--json"])).unwrap();
+    let ids: Vec<&str> =
+        found["suggestions"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        ["zswap", "zram-size", "swappiness", "zram-lz4", "dirty-bytes", "thrash-guard"]
+    );
+    assert_eq!(found["machine"]["swaps"][0]["zram"]["ratio"], 3.0);
+    let text = m.run(&["tune"]);
+    assert!(text.contains("compressed with zstd, 3.0 times smaller"), "{text}");
+    assert!(text.contains("sudo sysctl vm.swappiness=150"), "{text}");
+}
+
+#[test]
 fn explains_missing_data() {
     let m = Machine::new("missing");
     assert!(m.try_run(&["plan"]).1.contains("nothing recorded yet"));

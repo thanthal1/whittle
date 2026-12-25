@@ -1,14 +1,22 @@
 #!/bin/bash
-# Can whittle's benchmark detect a change that is known to matter? Boots two throwaway
-# virtual machines with 640 MiB of memory each. Much less, and zram has no room to work. One compares swap on a slow disk with
-# swap in compressed memory (zram). The other compares the disk with itself, which
-# should show nothing. The host's own swap is never touched. Takes about two minutes.
+# Checks the benchmark, and the advice in src/tune.rs, against each other. Boots small
+# throwaway virtual machines side by side, each comparing two ways to swap while the
+# memory job fills all memory:
+#
+#   zram          a slow disk, then zram     known to matter, so it must show
+#   itself        the slow disk, twice       must show nothing
+#   zswap         zram with zswap in front, then without
+#   page-cluster  zram reading 8 pages at a time, then 1
+#
+# The host's own swap is never touched. Takes about two minutes.
 #
 # Needs qemu, cpio, zstd and a readable kernel in /usr/lib/modules.
-# Usage: tests/vm/zram.sh [rounds]
+# Usage: tests/vm/swap.sh [rounds] [comparison...]
 set -euo pipefail
 
-rounds=${1:-4}
+rounds=${1:-5}
+shift || true
+[ $# -gt 0 ] || set -- zram itself zswap page-cluster
 cd "$(dirname "$0")/../.."
 release=$(uname -r)
 modules=/usr/lib/modules/$release
@@ -58,14 +66,18 @@ echo 0 >/sys/kernel/mm/lru_gen/min_ttl_ms
 mkswap /dev/zram0 >/dev/null
 disk='swapoff /dev/zram0 2>/dev/null; grep -q vda /proc/swaps || swapon /dev/vda'
 zram='swapoff /dev/vda 2>/dev/null; grep -q zram0 /proc/swaps || swapon /dev/zram0'
-if grep -q against=zram /proc/cmdline; then
-    echo "=== A: slow disk, B: zram"
-    b=\$zram
-else
-    echo "=== A and B: slow disk"
-    b=\$disk
-fi
-whittle --state /tmp bench ab --rounds $rounds --fill-ram --a "\$disk" --b "\$b" memory 2>&1
+zswap=/sys/module/zswap/parameters/enabled
+near=/proc/sys/vm/page-cluster
+echo 0 >\$near
+against=\$(cat /proc/cmdline); against=\${against##*against=}
+case \$against in
+    zram) a=\$disk b=\$zram ;;
+    itself) a=\$disk b=\$disk ;;
+    zswap) a="\$zram; echo Y >\$zswap" b="\$zram; echo N >\$zswap" ;;
+    page-cluster) a="\$zram; echo 3 >\$near" b="\$zram; echo 0 >\$near" ;;
+esac
+echo "=== \$against"
+whittle --state /tmp bench ab --rounds $rounds --fill-ram --a "\$a" --b "\$b" memory 2>&1
 echo "=== end"
 swapoff /dev/vda /dev/zram0 2>/dev/null
 echo o >/proc/sysrq-trigger
@@ -87,14 +99,14 @@ boot() {
         -drive "file=$swap,format=raw,if=virtio,cache=none,throttling.iops-total=1500,throttling.bps-total=100000000" \
         </dev/null >"$lab/log-$1" 2>&1
 }
-# Two starved machines would only measure the host's own shortage.
-[ "$(awk '/MemAvailable/ {print $2}' /proc/meminfo)" -gt 2000000 ] || { echo "Needs 2 GB of free memory" >&2; exit 1; }
+# Starved machines would only measure the host's own shortage.
+[ "$(awk '/MemAvailable/ {print $2}' /proc/meminfo)" -gt $(($# * 900000)) ] || { echo "Needs 0.9 GB of free memory for each" >&2; exit 1; }
 trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
-boot zram &
-boot itself &
+for against; do boot "$against" & done
 wait
-for log in "$lab"/log-{zram,itself}; do
-    sed -n '/=== A/,/=== end/p' "$log" | grep -a -v -e ' round ' -e '=== end' -e '^\[ *[0-9]' || true
+for against; do
+    log=$lab/log-$against
+    sed -n "/=== $against/,/=== end/p" "$log" | grep -a -v -e ' round ' -e '=== end' -e '^\[ *[0-9]' || true
     grep -q '=== end' "$log" || { echo "This machine stopped early. See $log" >&2; failed=1; }
 done
 exit "${failed:-0}"

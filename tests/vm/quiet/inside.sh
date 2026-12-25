@@ -48,6 +48,16 @@ check "a text screen shows" [ "$(screen)" = tty8 ]
 normal 0
 check "output reached the terminal" grep -q hello /run/output
 
+echo "=== a change of settings, compared"
+before=$(cat /proc/sys/vm/page-cluster)
+cat >/run/command.new <<END
+whittle quiet -- whittle bench ab start --rounds 2 --a 'v=$before; sysctl -q vm.page-cluster=\$v' --b 'sysctl -q vm.page-cluster=1; cat /proc/sys/vm/page-cluster >>/run/tried'
+END
+rm -f /run/status; mv /run/command.new /run/command
+normal 0 60
+check "the other setting was tried" grep -qx 1 /run/tried
+check "the first setting is back" [ "$(cat /proc/sys/vm/page-cluster)" = "$before" ]
+
 echo "=== a command that fails"
 begin "whittle quiet -- false"; normal 1
 

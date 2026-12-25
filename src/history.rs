@@ -135,6 +135,20 @@ impl History {
         }
     }
 
+    /// The share of time some program waited for memory, on the middle one of all days.
+    /// A day of heavy benchmarks or one bad afternoon should not decide it.
+    pub fn memory_waits(&self) -> Option<f64> {
+        let mut days: Vec<f64> = self
+            .days
+            .values()
+            .filter(|d| d.covered > 0)
+            .map(|d| d.stalls.memory as f64 / 1e6 / d.covered as f64)
+            .collect();
+        days.sort_by(f64::total_cmp);
+        // The lower middle of an even number.
+        days.get(days.len().saturating_sub(1) / 2).copied()
+    }
+
     /// How many recorded days have passed since a new module last appeared.
     pub fn quiet_days(&self) -> usize {
         match self.modules.values().map(|s| s.first / DAY).max() {

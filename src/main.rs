@@ -15,6 +15,7 @@ mod history;
 mod plan;
 mod quiet;
 mod sample;
+mod tune;
 
 use anyhow::{bail, Context, Result};
 use catalog::{normalize, Catalog};
@@ -68,6 +69,12 @@ enum Command {
         #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
         after: u32,
     },
+    /// Suggest memory and swap settings to try, with reasons
+    Tune {
+        /// Print what was found and suggested as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Measure whether a change helps, or is just noise
     Bench {
         #[command(subcommand)]
@@ -113,6 +120,16 @@ fn run(cli: Cli) -> Result<()> {
     };
     if let Command::Bench { command } = cli.command {
         return bench::run(command, &state);
+    }
+    if let Command::Tune { json } = cli.command {
+        let machine = tune::Machine::read(&cli.root)?;
+        if json {
+            let all = serde_json::json!({ "machine": machine, "suggestions": machine.suggest() });
+            say!("{}", serde_json::to_string_pretty(&all)?);
+        } else {
+            tune::show(&machine, History::load(&state)?.memory_waits());
+        }
+        return Ok(());
     }
     if let Command::Record = cli.command {
         let sample = Sample::take(&cli.root)?;

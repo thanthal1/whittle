@@ -151,7 +151,7 @@ pub fn run(options: Quiet) -> Result<()> {
     say!("It ends by itself, after {} minutes at most. Ctrl-C there ends it sooner.", options.limit);
     let mut start = Command::new("systemd-run");
     start
-        .args(["--quiet", "--wait", "--collect"])
+        .args(["--quiet", "--wait", "--collect", "--expand-environment=no"])
         .arg(format!("--unit={UNIT}"))
         .arg(format!("--slice={SLICE}"))
         .args(["--setenv=HOME=/root", "--setenv=XDG_STATE_HOME=/var/lib", "--setenv=TERM=linux"])

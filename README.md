@@ -26,6 +26,7 @@ sent anywhere.
 | `whittle status` | Shows what it has learned, and how much time was lost waiting on CPU, memory and disk |
 | `whittle plan` | Shows which modules could be blocked. `--list` names them, `--json` gives every reason |
 | `whittle why <module>` | Explains one module. Also takes an alias or a hardware ID |
+| `whittle tune` | Suggests memory and swap settings to try, and why. Changes nothing |
 | `whittle backtest` | Replays the past: what would blocking have broken, had it started after a week? |
 
 ## Record on a schedule
@@ -61,11 +62,10 @@ whittle bench check
 ```
 
 Then compare two settings. A should be what you have now: it is put back at the end,
-even after an error or Ctrl-C. These commands run as you, so for system settings run
-the whole thing as root:
+even after an error or Ctrl-C. System settings need root, which `whittle quiet` provides:
 
 ```bash
-sudo ~/.local/bin/whittle --state /var/tmp/whittle bench ab memory --a 'sysctl vm.swappiness=100' --b 'sysctl vm.swappiness=150'
+whittle quiet -- whittle bench ab open --a 'echo 128 >/sys/block/sda/queue/read_ahead_kb' --b 'echo 512 >/sys/block/sda/queue/read_ahead_kb'
 ```
 
 For setups that need a restart, such as another kernel, save runs from at least two
@@ -78,7 +78,8 @@ whittle bench compare stock tuned
 
 - On a busy desktop only very large changes stand out. Use `whittle quiet`, below.
 - The `memory` job runs in a 256 MiB box, so the rest of the machine doesn't notice.
-  `--fill-ram` uses all free memory instead.
+  `--fill-ram` uses all free memory instead. Use that to compare zram with anything
+  else: the kernel doesn't count what zram holds as part of the box.
 - `open` keeps a 256 MiB file in the state directory. `save` writes 64 MiB each time.
 
 ## Measure without interference

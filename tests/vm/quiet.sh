@@ -19,7 +19,7 @@ for desc in pathlib.Path("/var/lib/pacman/local").glob("*/desc"):
     packages[fields["NAME"]] = (desc.with_name("files"), bare("DEPENDS"))
     for p in bare("PROVIDES"):
         provides.setdefault(p, fields["NAME"])
-want = "filesystem systemd dbus-broker-units bash coreutils util-linux grep kbd shadow python".split()
+want = "filesystem systemd dbus-broker-units bash coreutils util-linux grep kbd shadow procps-ng python".split()
 seen = set()
 while want:
     p = want.pop()

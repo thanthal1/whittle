@@ -1,41 +1,50 @@
 //! Keeps the program you are using smooth while others work.
 //!
-//! When a program you are not looking at takes a large share of the processor, its
-//! control group is marked idle, so it gets what the rest leave, and it is kept off one or
-//! two of the fastest cores. It is let go the moment you switch to it. Never held back: the program in use and everything it started, and
-//! anything playing or recording sound.
+//! Three things together, which each do little alone:
 //!
-//! Marking it idle is not enough by itself. It would still fill the other half of a core
-//! the program in use runs on, and take the fast cores and leave it a slow one.
+//! - It gets a hundred times the usual share of the processor, from the moment you turn to
+//!   it. KDE's foreground booster does the same.
+//! - While others keep the processor busy, nothing else runs on the other half of its core.
+//!   The kernel calls this core scheduling. The other half is free again whenever the
+//!   program rests, so it costs the others next to nothing.
+//! - Meanwhile it stays on the fast cores, unless it could use more than those.
 //!
-//! systemd does the changing, in the user's own session, and a user may place their own
-//! programs, so none of this needs root.
-//! What was changed is noted before the change, and systemd undoes it whenever the
-//! service ends, for any reason.
+//! Nothing is held back. Programs playing or recording sound get the same share, or a busy
+//! program in front could make a call stutter.
+//!
+//! systemd sets the share, in the user's own session, and a user may mark and place their
+//! own programs, so none of this needs root. What was changed is noted before the change,
+//! and systemd undoes it whenever the service ends, for any reason.
 
+use crate::cores::{self, place, placement};
 use anyhow::{bail, ensure, Context, Result};
 use clap::Subcommand;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const UNIT: &str = "whittle-focus";
-const TICK: Duration = Duration::from_secs(1);
+/// How often to see how busy the processor is, which is one small file.
+const TICK: Duration = Duration::from_millis(250);
+/// How often to go through every process, once others are known to be busy.
+const LOOK: Duration = Duration::from_secs(1);
+/// The usual share is 100, and this is the most there is.
+const SHARE: &str = "10000";
 
 #[derive(Subcommand)]
 pub enum Focus {
     /// Start watching, until `off` or logging out
     On,
-    /// Stop, and let everything go
+    /// Stop, and put everything back
     Off,
-    /// Show whether it is on and what is held back
+    /// Show whether it is on and what it is doing
     Status,
     /// Watch in the foreground. What `on` starts
     #[command(hide = true)]
@@ -48,14 +57,14 @@ pub enum Focus {
     Undo,
 }
 
-pub fn run(command: Focus, notes: Option<&Path>) -> Result<()> {
-    let held = || Held::load(notes);
+pub fn run(command: Focus, notes: Option<&Path>, history: &Path) -> Result<()> {
+    let changes = || Changes::load(notes);
     match command {
         Focus::On => on(),
         Focus::Off => {
             ensure!(active(), "it is not on");
             systemctl(&["stop", UNIT])?;
-            say!("Off. Nothing is held back.");
+            say!("Off. Everything is as it was.");
             Ok(())
         }
         Focus::Status => {
@@ -63,16 +72,19 @@ pub fn run(command: Focus, notes: Option<&Path>) -> Result<()> {
                 say!("Off. Turn it on with `whittle focus on`.");
                 return Ok(());
             }
-            let held = held()?;
-            say!("On. {}", if held.units.is_empty() { "Nothing is held back right now." } else { "Held back:" });
-            for unit in held.units.keys() {
+            let changes = changes()?;
+            say!("On. {}", if changes.shares.is_empty() { "Nothing goes first right now." } else { "Going first:" });
+            for unit in changes.shares.keys() {
                 say!("  {}", readable(unit));
+            }
+            if changes.mark.is_some() {
+                say!("\nOthers are busy, so nothing shares a core with the program in use.");
             }
             say!("\nWhat it did: journalctl --user -u {UNIT}");
             Ok(())
         }
-        Focus::Watch { slice } => watch(&slice, held()?),
-        Focus::Undo => held()?.release_all(),
+        Focus::Watch { slice } => watch(&slice, changes()?, history),
+        Focus::Undo => changes()?.undo(),
     }
 }
 
@@ -98,7 +110,7 @@ fn on() -> Result<()> {
         .status()
         .context("starting systemd-run")?;
     ensure!(status.success(), "could not start the service");
-    say!("On until you log out. Programs you aren't using give way to the one you are.");
+    say!("On until you log out. The program you are using now goes first.");
     say!("See what it does with `whittle focus status`, and stop it with `whittle focus off`.");
     Ok(())
 }
@@ -113,179 +125,244 @@ fn systemctl(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// What one program did lately. Decides, and changes nothing.
+/// Whether something has been busy lately. Decides, and changes nothing.
 #[derive(Default, Debug)]
-struct Recent {
-    busy: u32,
+struct Busy {
+    now: bool,
     calm: u32,
 }
 
-#[derive(Debug, PartialEq)]
-enum Step {
-    Hold,
-    Release,
-}
-
-impl Recent {
+impl Busy {
     /// `share` is how much of the whole processor it used since the last look.
-    fn step(&mut self, share: f64, in_use: bool, held: bool) -> Option<Step> {
-        if in_use {
-            *self = Recent::default();
-            return held.then_some(Step::Release);
-        }
+    fn step(&mut self, share: f64) -> bool {
         // Between the two it stays as it is, or it would flip back and forth.
-        self.busy = if share >= 0.25 { self.busy + 1 } else { 0 };
         self.calm = if share < 0.10 { self.calm + 1 } else { 0 };
-        if !held && self.busy >= 2 {
-            Some(Step::Hold)
-        } else if held && self.calm >= 10 {
-            Some(Step::Release)
-        } else {
-            None
-        }
+        self.now = share >= 0.25 || (self.now && self.calm < 10);
+        self.now
     }
 }
 
-/// Units held back, with the share each had before. Kept in a file, so that whoever
-/// cleans up knows.
-struct Held {
-    units: BTreeMap<String, String>,
+/// Everything that has to be put back. Kept in a file, so that whoever cleans up knows.
+#[derive(Default, Serialize, Deserialize)]
+struct Changes {
+    /// Units that go first, with the share each had before.
+    shares: BTreeMap<String, String>,
+    /// What the kernel calls the mark on programs that share a core with no others.
+    mark: Option<u64>,
+    /// The processors that the program in use is kept on, if it is.
+    placed: Vec<usize>,
+    #[serde(skip)]
     path: PathBuf,
 }
 
-impl Held {
+impl Changes {
     /// From the folder given, or the one that is emptied when you log out.
-    fn load(dir: Option<&Path>) -> Result<Held> {
+    fn load(dir: Option<&Path>) -> Result<Changes> {
         let dir = match dir {
             Some(dir) => dir.to_path_buf(),
             None => std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?.into(),
         };
         let path = dir.join("whittle-focus.json");
-        let units = match fs::read(&path) {
+        let changes = match fs::read(&path) {
             Ok(text) => serde_json::from_slice(&text).with_context(|| format!("reading {}", path.display()))?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Changes::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        Ok(Held { units, path })
+        Ok(Changes { path, ..changes })
     }
 
     fn save(&self) -> Result<()> {
-        if self.units.is_empty() {
+        if self.shares.is_empty() && self.mark.is_none() && self.placed.is_empty() {
             let _ = fs::remove_file(&self.path);
             return Ok(());
         }
         // Renamed into place, so it is never half written.
         let new = self.path.with_extension("new");
-        fs::write(&new, serde_json::to_vec(&self.units)?)?;
+        fs::write(&new, serde_json::to_vec(self)?)?;
         Ok(fs::rename(new, &self.path)?)
     }
 
-    fn hold(&mut self, unit: &str) -> Result<()> {
-        let before = match systemctl(&["show", "--property=CPUWeight", "--value", "--", unit])?.as_str() {
-            // Someone already asked for this, so it is not ours to undo.
-            "idle" => return Ok(()),
-            "[not set]" => String::new(),
-            weight => weight.to_string(),
-        };
-        self.units.insert(unit.to_string(), before);
-        self.save()?;
-        set_share(unit, "idle")
-    }
-
-    fn release(&mut self, unit: &str) -> Result<()> {
-        let Some(before) = self.units.get(unit) else { return Ok(()) };
-        if let (Some(cores), Ok(folder)) = (Cores::read(), folder_of(unit)) {
-            cores.open(&folder);
+    /// These units go first, and no others.
+    fn favour(&mut self, wanted: &BTreeSet<String>) -> Result<()> {
+        for unit in wanted {
+            if self.shares.contains_key(unit) {
+                continue;
+            }
+            let before = match systemctl(&["show", "--property=CPUWeight", "--value", "--", unit])?.as_str() {
+                "[not set]" => String::new(),
+                share => share.to_string(),
+            };
+            self.shares.insert(unit.clone(), before);
+            self.save()?;
+            // It may have ended meanwhile, which is no reason to stop.
+            if let Err(e) = set_share(unit, SHARE) {
+                eprintln!("Could not put {} first: {e:#}", readable(unit));
+                self.shares.remove(unit);
+                self.save()?;
+            }
         }
-        // A unit that has ended took its setting with it.
-        let result = set_share(unit, before);
-        if result.is_err() && systemctl(&["is-active", "--quiet", "--", unit]).is_ok() {
-            return result;
-        }
-        self.units.remove(unit);
-        self.save()
-    }
-
-    fn release_all(&mut self) -> Result<()> {
         let mut outcome = Ok(());
-        for unit in self.units.keys().cloned().collect::<Vec<_>>() {
-            outcome = self.release(&unit).and(outcome);
+        for unit in self.shares.keys().filter(|u| !wanted.contains(*u)).cloned().collect::<Vec<_>>() {
+            // A unit that has ended took its share with it.
+            let result = set_share(&unit, &self.shares[&unit]);
+            if result.is_err() && systemctl(&["is-active", "--quiet", "--", &unit]).is_ok() {
+                outcome = outcome.and(result);
+                continue;
+            }
+            self.shares.remove(&unit);
+            self.save()?;
         }
         outcome
     }
+
+    /// Marks these, so that no unmarked program runs beside them on the same core.
+    fn keep_apart(&mut self, pids: &BTreeSet<u32>) -> Result<()> {
+        let new: Vec<u32> = pids.iter().copied().filter(|pid| mark_of(*pid) == Some(0)).collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let known = self.mark.and_then(|mark| pids.iter().copied().find(|pid| mark_of(*pid) == Some(mark)));
+        // A mark is handed on from the thread that has it, so a thread is made to have it.
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    match known {
+                        Some(pid) => core_sched(libc::PR_SCHED_CORE_SHARE_FROM, pid, 0)?,
+                        None => {
+                            core_sched(libc::PR_SCHED_CORE_CREATE, 0, 0)?;
+                            self.mark = mark_of(0);
+                            self.save()?;
+                        }
+                    }
+                    for pid in new {
+                        // It may have ended, or belong to someone else.
+                        let _ = core_sched(libc::PR_SCHED_CORE_SHARE_TO, pid, WHOLE_PROCESS);
+                    }
+                    Ok(())
+                })
+                .join()
+                .expect("marking does not panic")
+        })
+    }
+
+    /// Keeps these on the fast cores.
+    fn keep_on(&mut self, pids: &BTreeSet<u32>, cores: &Cores) -> Result<()> {
+        if self.placed != cores.fast_ids {
+            self.placed = cores.fast_ids.clone();
+            self.save()?;
+        }
+        pids.iter().for_each(|pid| move_threads(*pid, &cores.all, &cores.fast));
+        Ok(())
+    }
+
+    /// Lets them use every core again.
+    fn anywhere(&mut self, all: &libc::cpu_set_t) -> Result<()> {
+        if !self.placed.is_empty() {
+            let from = cores::set(&self.placed);
+            for pid in self.marked() {
+                move_threads(pid, &from, all);
+            }
+            self.placed = vec![];
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Every process that carries the mark. It is passed on to all that a program starts,
+    /// also to what has since been cut loose from it. Without marks, any could be one.
+    fn marked(&self) -> Vec<u32> {
+        let all = processes().into_keys();
+        match self.mark {
+            Some(mark) => all.filter(|pid| mark_of(*pid) == Some(mark)).collect(),
+            None => all.collect(),
+        }
+    }
+
+    fn mix_again(&mut self, all: &libc::cpu_set_t) -> Result<()> {
+        self.anywhere(all)?;
+        if self.mark.is_some() {
+            // This thread has no mark, so what it hands on is none.
+            for pid in self.marked() {
+                let _ = core_sched(libc::PR_SCHED_CORE_SHARE_TO, pid, WHOLE_PROCESS);
+            }
+            self.mark = None;
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    fn undo(&mut self) -> Result<()> {
+        let mixed = self.mix_again(&all_cores()?);
+        self.favour(&BTreeSet::new()).and(mixed)
+    }
 }
 
-/// Which cores work held back may use.
+const WHOLE_PROCESS: libc::c_ulong = 1;
+
+fn core_sched(what: libc::c_int, pid: u32, scope: libc::c_ulong) -> Result<()> {
+    // SAFETY: these take only numbers.
+    match unsafe { libc::prctl(libc::PR_SCHED_CORE, what, pid as libc::pid_t, scope, 0) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()).context("asking for core scheduling"),
+    }
+}
+
+/// 0 is no mark. None if the process has gone, or the kernel has no such thing.
+fn mark_of(pid: u32) -> Option<u64> {
+    let mut mark = 0u64;
+    // SAFETY: the kernel writes 64 bits to the place given.
+    let failed = unsafe {
+        libc::prctl(libc::PR_SCHED_CORE, libc::PR_SCHED_CORE_GET, pid as libc::pid_t, 0, &mut mark as *mut u64)
+    };
+    (failed == 0).then_some(mark)
+}
+
+fn all_cores() -> Result<libc::cpu_set_t> {
+    placement(0).context("asking which cores may be used")
+}
+
+/// Every core this may use, and the fast ones of them.
 struct Cores {
     all: libc::cpu_set_t,
-    rest: libc::cpu_set_t,
+    fast: libc::cpu_set_t,
+    fast_ids: Vec<usize>,
+    count: usize,
+    /// Some are clearly slower, so it matters which.
+    differ: bool,
 }
 
 impl Cores {
-    /// None when there are too few to leave one free.
-    fn read() -> Option<Cores> {
-        let all = placement(0)?;
-        let mut rest = all;
-        let list: Vec<Cpu> = (0..libc::CPU_SETSIZE as usize)
-            // SAFETY: only looks at a bit within the set.
-            .filter(|cpu| unsafe { libc::CPU_ISSET(*cpu, &all) })
-            .map(|id| {
-                let read = |file| fs::read_to_string(format!("/sys/devices/system/cpu/cpu{id}/{file}"));
-                let core = read("topology/thread_siblings_list").unwrap_or_else(|_| id.to_string());
-                let speed = read("cpufreq/cpuinfo_max_freq").ok().and_then(|s| s.trim().parse().ok());
-                Cpu { id, core, speed: speed.unwrap_or(0) }
-            })
-            .collect();
-        let free = keep_free(&list);
-        // SAFETY: the numbers came from a set of this size.
-        free.iter().for_each(|cpu| unsafe { libc::CPU_CLR(*cpu, &mut rest) });
-        (!free.is_empty()).then_some(Cores { all, rest })
-    }
-
-    fn keep_off(&self, folder: &Path) {
-        move_threads(folder, &self.all, &self.rest);
-    }
-
-    fn open(&self, folder: &Path) {
-        move_threads(folder, &self.rest, &self.all);
+    fn read(history: &Path) -> Result<Cores> {
+        let all = all_cores()?;
+        // Without a history there is still the rating.
+        let speeds = crate::history::History::load(history).map(|h| h.core_speeds()).unwrap_or_default();
+        // SAFETY: only looks at bits within the set.
+        let mine = |cpu: &usize| *cpu < libc::CPU_SETSIZE as usize && unsafe { libc::CPU_ISSET(*cpu, &all) };
+        let fast: Vec<usize> =
+            cores::fast(&cores::read(Path::new("/")), &speeds).into_iter().filter(mine).collect();
+        let count = (0..libc::CPU_SETSIZE as usize).filter(mine).count();
+        let differ = !fast.is_empty() && fast.len() < count;
+        Ok(Cores { all, fast: cores::set(&fast), fast_ids: fast, count, differ })
     }
 }
 
-struct Cpu {
-    id: usize,
-    /// The same for both halves of a core that runs two threads.
-    core: String,
-    speed: u64,
-}
-
-/// The fastest one or two whole cores. Two of twelve were measured to help more than one
-/// does. On a small processor two would take too much from the work held back.
-fn keep_free(cpus: &[Cpu]) -> Vec<usize> {
-    let mut cores: Vec<(u64, &str)> = Vec::new();
-    for cpu in cpus {
-        if !cores.iter().any(|(_, core)| *core == cpu.core) {
-            cores.push((cpu.speed, &cpu.core));
+/// Moves the threads that are placed exactly so. Any placed otherwise had a reason.
+fn move_threads(pid: u32, from: &libc::cpu_set_t, to: &libc::cpu_set_t) {
+    // Again if there were any, since one may have started another meanwhile, which then
+    // has the same place as its parent had.
+    for _ in 0..5 {
+        let mut moved = false;
+        for thread in fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
+            let Some(thread) = thread.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+            // SAFETY: only compares two sets.
+            if placement(thread).is_some_and(|now| unsafe { libc::CPU_EQUAL(&now, from) }) {
+                moved |= place(thread, to).is_ok();
+            }
+        }
+        if !moved {
+            break;
         }
     }
-    if cores.len() < 2 {
-        return vec![];
-    }
-    let count = (cores.len() / 6).clamp(1, 2);
-    // A stable sort, so the first of equals comes first.
-    cores.sort_by_key(|(speed, _)| std::cmp::Reverse(*speed));
-    cpus.iter().filter(|cpu| cores[..count].iter().any(|(_, core)| *core == cpu.core)).map(|cpu| cpu.id).collect()
-}
-
-/// Every process in a control group and those below it.
-fn members(folder: &Path) -> Vec<u32> {
-    let list = fs::read_to_string(folder.join("cgroup.procs")).unwrap_or_default();
-    let mut all: Vec<u32> = list.lines().filter_map(|pid| pid.parse().ok()).collect();
-    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            all.extend(members(&entry.path()));
-        }
-    }
-    all
 }
 
 /// Where a unit's control group is.
@@ -295,175 +372,174 @@ fn folder_of(unit: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(format!("/sys/fs/cgroup{path}")))
 }
 
-/// Where a thread may run. 0 is this one.
-fn placement(thread: u32) -> Option<libc::cpu_set_t> {
-    // SAFETY: the kernel fills in a set of the size given.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        let failed = libc::sched_getaffinity(thread as _, size_of::<libc::cpu_set_t>(), &mut set);
-        (failed == 0).then_some(set)
-    }
-}
-
-/// Moves the threads that are placed exactly so. Any placed otherwise had a reason.
-fn move_threads(folder: &Path, from: &libc::cpu_set_t, to: &libc::cpu_set_t) {
-    // Again if there were any, since one may have started another meanwhile, which then
-    // has the same place as its parent had.
-    for _ in 0..5 {
-        let mut moved = false;
-        for pid in members(folder) {
-            for thread in fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
-                let Some(thread) = thread.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
-                    continue;
-                };
-                // SAFETY: only compares two sets, and reads one of the size given.
-                unsafe {
-                    if placement(thread).is_some_and(|now| libc::CPU_EQUAL(&now, from)) {
-                        moved |= libc::sched_setaffinity(thread as _, size_of::<libc::cpu_set_t>(), to) == 0;
-                    }
-                }
-            }
-        }
-        if !moved {
-            break;
-        }
-    }
-}
-
 fn set_share(unit: &str, share: &str) -> Result<()> {
     systemctl(&["set-property", "--runtime", "--", unit, &format!("CPUWeight={share}")]).map(drop)
 }
 
-fn watch(slice: &str, mut held: Held) -> Result<()> {
+fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
     let socket = socket()?;
     let root = folder_of(slice)?;
-    let cores = std::thread::available_parallelism()?.get() as f64;
+    let cores = Cores::read(history)?;
+    // SAFETY: only asks for a number.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
 
-    // Something left by one that could not clean up is let go first.
-    held.release_all()?;
+    // Something left by one that could not clean up is put back first.
+    changes.undo()?;
 
     let mut events = subscribe(&socket)?;
-    let mut recent: BTreeMap<String, Recent> = BTreeMap::new();
-    let places = Cores::read();
-    let mut before = usage(&root);
-    let mut looked = Instant::now();
-    let mut window = in_use(&socket)?;
-    let mut front = programs(&root, window);
     let mut sound = Sound { root: root.clone(), programs: BTreeSet::new(), asked: None };
+    let (mut others, mut itself) = (Busy::default(), Busy::default());
+    let mut apart = true; // Until the kernel says it cannot.
+    let mut front = Front::new(&root, in_use(&socket)?);
+    let (mut looked, mut before) = (Instant::now(), total_time()?);
+    changes.favour(&front.units)?;
     println!("Watching {}", root.display());
     loop {
-        let wait = TICK.saturating_sub(looked.elapsed());
-        if changed(&mut events, wait)? {
+        let tick = if others.now || itself.now { LOOK } else { TICK };
+        if changed(&mut events, tick.saturating_sub(looked.elapsed()))? {
             let now = in_use(&socket)?;
             // Most changes are only to a title. No window at all means a menu or an empty
             // screen, and says nothing about what is wanted next.
-            if now.is_none() || now == window {
-                continue;
-            }
-            window = now;
-            front = programs(&root, window);
-            // At once, since it is what you are looking at now.
-            for unit in held.units.keys().cloned().collect::<Vec<_>>() {
-                if front.as_ref().is_none_or(|f| f.contains(&unit)) {
-                    held.release(&unit)?;
-                    println!("Let go: {}", readable(&unit));
+            if now.is_some() && now != front.window {
+                front = Front::new(&root, now);
+                itself = Busy::default();
+                changes.favour(&front.units)?;
+                changes.mix_again(&cores.all)?;
+                if others.now {
+                    separate(&mut changes, &front, &cores, true, &mut apart)?;
                 }
+                (looked, before) = (Instant::now(), total_time()?);
             }
         }
-        if looked.elapsed() < TICK {
+        let tick = if others.now || itself.now { LOOK } else { TICK };
+        if looked.elapsed() < tick {
             continue;
         }
-        let (now, seconds) = (usage(&root), looked.elapsed().as_secs_f64());
-        looked = Instant::now();
-        recent.retain(|unit, _| now.contains_key(unit));
-        for unit in held.units.keys().cloned().collect::<Vec<_>>() {
-            if !now.contains_key(&unit) {
-                held.release(&unit)?;
-            } else if sound.made_by(&unit) {
-                held.release(&unit)?;
-                println!("Let go: {}, which is using sound", readable(&unit));
-            }
+        let (now, seconds) = (total_time()?, looked.elapsed().as_secs_f64());
+        let whole = seconds * ticks * cores.count as f64;
+        let used = now.saturating_sub(before) as f64 / whole;
+        (looked, before) = (Instant::now(), now);
+
+        // Looking at every process takes some work, so not while little is going on.
+        let was = (others.now, itself.now);
+        let mine = if used >= 0.10 || others.now || itself.now || front.looks >= 20 {
+            (front.look() as f64 / whole).min(used)
+        } else {
+            front.looks += 1;
+            0.0
+        };
+        others.step(used - mine);
+        itself.step(mine);
+        if others.now != was.0 {
+            println!("{}", if others.now { "Others are busy: nothing shares a core with it" } else { "Others are calm" });
         }
-        for (unit, used) in &now {
-            let Some(earlier) = before.get(unit) else { continue };
-            let share = used.saturating_sub(*earlier) as f64 / 1e6 / seconds / cores;
-            let in_front = front.as_ref().is_none_or(|f| f.contains(unit));
-            let was_held = held.units.contains_key(unit);
-            match recent.entry(unit.clone()).or_default().step(share, in_front, was_held) {
-                Some(Step::Release) => {
-                    held.release(unit)?;
-                    println!("Let go: {}", readable(unit));
-                }
-                Some(Step::Hold) => {
-                    // Looked up again, since the program in use may have started it just now.
-                    front = programs(&root, window);
-                    if front.as_ref().is_none_or(|f| f.contains(unit)) || sound.made_by(unit) {
-                        recent.insert(unit.clone(), Recent::default());
-                        continue;
-                    }
-                    // It may have ended meanwhile, which is no reason to stop.
-                    match held.hold(unit) {
-                        Ok(()) => println!("Held back: {}, using {:.0}% of the processor", readable(unit), share * 100.0),
-                        Err(e) => eprintln!("Could not hold back {}: {e:#}", readable(unit)),
-                    }
-                }
-                None => {}
-            }
+        if front.pid.is_some() && (others.now || itself.now) {
+            // It may have started programs since, and others may have begun to play.
+            front.find_units(&root);
+            changes.favour(&front.units.union(sound.programs()).cloned().collect())?;
         }
-        // Every time, for what it has started since from outside.
-        if let Some(places) = &places {
-            held.units.keys().for_each(|unit| places.keep_off(&root.join(unit)));
+        if others.now {
+            separate(&mut changes, &front, &cores, !itself.now, &mut apart)?;
+        } else if was.0 {
+            changes.mix_again(&cores.all)?;
+            changes.favour(&front.units)?;
         }
-        before = now;
     }
 }
 
-/// Processor time used by each running program in the slice, in microseconds.
-fn usage(root: &Path) -> BTreeMap<String, u64> {
-    let mut all = BTreeMap::new();
-    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
-        let Ok(stat) = fs::read_to_string(entry.path().join("cpu.stat")) else { continue };
-        let used = stat.lines().find_map(|l| l.strip_prefix("usage_usec ")?.parse().ok());
-        if let (Some(used), Ok(name)) = (used, entry.file_name().into_string()) {
-            all.insert(name, used);
+/// Keeps others off the cores the program in use runs on. `few` says that it needs no more
+/// than the fast ones.
+fn separate(changes: &mut Changes, front: &Front, cores: &Cores, few: bool, apart: &mut bool) -> Result<()> {
+    if front.units.is_empty() {
+        return Ok(());
+    }
+    if *apart {
+        if let Err(e) = changes.keep_apart(&front.family) {
+            // Not one that runs two threads on a core, or a kernel built without it.
+            println!("Going on without core scheduling: {e:#}");
+            *apart = false;
         }
     }
-    all.remove(&format!("{UNIT}.service"));
+    match cores.differ && few {
+        true => changes.keep_on(&front.family, cores),
+        false => changes.anywhere(&cores.all),
+    }
+}
+
+/// Processor time used by everything since startup, in ticks.
+fn total_time() -> Result<u64> {
+    let stat = fs::read_to_string("/proc/stat").context("reading /proc/stat")?;
+    let busy = stat.lines().next().and_then(|l| cores::busy_of(l.strip_prefix("cpu")?));
+    Ok(busy.context("unexpected contents in /proc/stat")?.0)
+}
+
+/// The program in use, with everything it started. A terminal's shells can be programs of
+/// their own, and a build running there is what you are watching.
+#[derive(Default)]
+struct Front {
+    window: Option<u32>,
+    /// None as well if there is no telling whose window it is.
+    pid: Option<u32>,
+    family: BTreeSet<u32>,
+    units: BTreeSet<String>,
+    time: u64,
+    looks: u32,
+}
+
+impl Front {
+    fn new(root: &Path, window: Option<u32>) -> Front {
+        // Stands in for every X11 program, and there is no telling which one is in use.
+        let known = window.filter(|pid| {
+            !fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name.starts_with("xwayland"))
+        });
+        let mut front = Front { window, pid: known, ..Front::default() };
+        front.look();
+        front.find_units(root);
+        front
+    }
+
+    /// Finds the family again, and gives the processor time it used since the last look.
+    /// What a child used counts for its parent once it ends, so nothing is lost.
+    fn look(&mut self) -> u64 {
+        self.looks = 0;
+        let Some(pid) = self.pid else { return 0 };
+        let all = processes();
+        self.family = family(&all, pid);
+        let time: u64 = self.family.iter().filter_map(|pid| all.get(pid)).map(|p| p.time).sum();
+        time.saturating_sub(std::mem::replace(&mut self.time, time))
+    }
+
+    fn find_units(&mut self, root: &Path) {
+        self.units = self.family.iter().filter_map(|pid| program_of(root, *pid)).collect();
+    }
+}
+
+struct Process {
+    parent: u32,
+    /// Used by it and by the children it has seen end, in ticks.
+    time: u64,
+}
+
+fn processes() -> HashMap<u32, Process> {
+    let mut all = HashMap::new();
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else { continue };
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else { continue };
+        // The name comes in brackets and may hold anything, so count from its end.
+        let Some((_, rest)) = stat.rsplit_once(')') else { continue };
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let Some(parent) = words.get(1).and_then(|p| p.parse().ok()) else { continue };
+        let time = words.iter().skip(11).take(4).filter_map(|t| t.parse::<u64>().ok()).sum();
+        all.insert(pid, Process { parent, time });
+    }
     all
 }
 
-/// Which program in the slice a process belongs to.
-fn program_of(root: &Path, pid: u32) -> Option<String> {
-    let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-    let path = Path::new("/sys/fs/cgroup").join(text.trim().strip_prefix("0::/")?);
-    let first = path.strip_prefix(root).ok()?.components().next()?;
-    first.as_os_str().to_str().map(String::from)
-}
-
-/// The programs of a process and of everything it started. A terminal's shells can be
-/// programs of their own, and a build running there is what you are watching.
-///
-/// None when it cannot be told, and then nothing is held back.
-fn programs(root: &Path, pid: Option<u32>) -> Option<BTreeSet<String>> {
-    let pid = pid?;
-    // Stands in for every X11 program, so any of them could be the one in use.
-    if fs::read_to_string(format!("/proc/{pid}/comm")).ok()?.starts_with("xwayland") {
-        return Some(usage(root).into_keys().collect());
-    }
-    Some(family(pid).into_iter().filter_map(|pid| program_of(root, pid)).collect())
-}
-
 /// A process and everything it started that is still running.
-fn family(pid: u32) -> BTreeSet<u32> {
+fn family(all: &HashMap<u32, Process>, pid: u32) -> BTreeSet<u32> {
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
-    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let Some(child) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
-        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else { continue };
-        // The name comes in brackets and may hold anything, so count from its end.
-        let parent = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(1)?.parse().ok());
-        if let Some(parent) = parent {
-            children.entry(parent).or_default().push(child);
-        }
+    for (child, process) in all {
+        children.entry(process.parent).or_default().push(*child);
     }
     let (mut todo, mut found) = (vec![pid], BTreeSet::new());
     while let Some(pid) = todo.pop() {
@@ -474,7 +550,15 @@ fn family(pid: u32) -> BTreeSet<u32> {
     found
 }
 
-/// Programs playing or recording sound. Holding back a call would be heard.
+/// Which program in the slice a process belongs to.
+fn program_of(root: &Path, pid: u32) -> Option<String> {
+    let text = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let path = Path::new("/sys/fs/cgroup").join(text.trim().strip_prefix("0::/")?);
+    let first = path.strip_prefix(root).ok()?.components().next()?;
+    first.as_os_str().to_str().map(String::from)
+}
+
+/// Programs playing or recording sound.
 struct Sound {
     root: PathBuf,
     programs: BTreeSet<String>,
@@ -482,8 +566,8 @@ struct Sound {
 }
 
 impl Sound {
-    /// Asks PipeWire, though not every second: it takes some work to answer.
-    fn made_by(&mut self, unit: &str) -> bool {
+    /// Asks PipeWire, though not every time: it takes some work to answer.
+    fn programs(&mut self) -> &BTreeSet<String> {
         if self.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(4)) {
             self.asked = Some(Instant::now());
             let out = Command::new("pw-dump").stderr(Stdio::null()).output();
@@ -492,7 +576,7 @@ impl Sound {
             self.programs =
                 sound_processes(&all).into_iter().filter_map(|pid| program_of(&self.root, pid)).collect();
         }
-        self.programs.contains(unit)
+        &self.programs
     }
 }
 
@@ -592,28 +676,40 @@ fn readable(unit: &str) -> String {
 mod tests {
     use super::*;
 
-    fn feed(recent: &mut Recent, share: f64, times: u32, held: bool) -> Option<Step> {
-        (0..times).map(|_| recent.step(share, false, held)).last().unwrap()
+    #[test]
+    fn busy_starts_at_once_and_ends_slowly() {
+        let mut b = Busy::default();
+        assert!(!b.step(0.2));
+        assert!(b.step(0.3));
+        assert!(b.step(0.2), "in between it stays as it is");
+        assert!((0..9).all(|_| b.step(0.01)));
+        assert!(!b.step(0.01));
+        assert!(!b.step(0.2));
     }
 
     #[test]
-    fn holds_back_steady_work_only() {
-        let mut r = Recent::default();
-        assert_eq!(feed(&mut r, 0.9, 1, false), None);
-        assert_eq!(feed(&mut r, 0.0, 1, false), None);
-        assert_eq!(feed(&mut r, 0.9, 1, false), None, "a second burst is not steady work");
-        assert_eq!(feed(&mut r, 0.9, 1, false), Some(Step::Hold));
-        assert_eq!(feed(&mut Recent::default(), 0.2, 100, false), None);
+    fn a_family_is_all_that_came_from_it() {
+        let all = [(1, 0), (5, 1), (6, 5), (7, 6), (8, 1)]
+            .map(|(pid, parent)| (pid, Process { parent, time: 0 }))
+            .into();
+        assert_eq!(family(&all, 5), BTreeSet::from([5, 6, 7]));
+        assert_eq!(family(&all, 99), BTreeSet::from([99]));
     }
 
     #[test]
-    fn lets_go_when_used_or_long_calm() {
-        let mut r = Recent::default();
-        assert_eq!(feed(&mut r, 0.9, 50, true), None);
-        assert_eq!(feed(&mut r, 0.01, 9, true), None);
-        assert_eq!(feed(&mut r, 0.01, 1, true), Some(Step::Release));
-        assert_eq!(Recent::default().step(0.9, true, true), Some(Step::Release));
-        assert_eq!(Recent::default().step(0.9, true, false), None);
+    fn notes_survive_and_vanish_when_empty() {
+        let dir = std::env::temp_dir().join(format!("whittle-focus-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut c = Changes::load(Some(&dir)).unwrap();
+        c.shares.insert("a.scope".into(), "300".into());
+        c.mark = Some(u64::MAX);
+        c.save().unwrap();
+        let mut again = Changes::load(Some(&dir)).unwrap();
+        assert_eq!((again.shares["a.scope"].as_str(), again.mark, again.placed.len()), ("300", Some(u64::MAX), 0));
+        (again.shares, again.mark) = (BTreeMap::new(), None);
+        again.save().unwrap();
+        assert!(!dir.join("whittle-focus.json").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -630,20 +726,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sound_processes(&all), BTreeSet::from([70, 90]));
-    }
-
-    #[test]
-    fn leaves_whole_fast_cores_free() {
-        // Like an i7-1260P: four fast cores of two threads, then eight slow ones.
-        let mixed: Vec<Cpu> = (0..16)
-            .map(|id| match id {
-                0..8 => Cpu { id, core: (id / 2).to_string(), speed: 4_700_000 },
-                _ => Cpu { id, core: id.to_string(), speed: 3_400_000 },
-            })
-            .collect();
-        assert_eq!(keep_free(&mixed), [0, 1, 2, 3]);
-        assert_eq!(keep_free(&mixed[6..10]), [6, 7], "one is enough to give up on a small one");
-        assert_eq!(keep_free(&mixed[..2]), [0usize; 0], "there is only one core");
     }
 
     #[test]

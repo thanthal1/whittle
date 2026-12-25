@@ -1,4 +1,5 @@
-//! Looks at memory, swap and their settings, and suggests what to try. It only reads.
+//! Looks at the processor, memory, swap and their settings, and suggests what to try. It
+//! only reads.
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -24,6 +25,78 @@ pub struct Machine {
     /// Kill a program rather than thrash, when this many milliseconds of recent use no
     /// longer fit. Missing on kernels without the multi-generational LRU.
     thrash_guard: Option<u64>,
+    processor: Processor,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+struct Processor {
+    driver: String,
+    governor: String,
+    /// What the hardware is told to weigh speed against, where it picks the speed itself.
+    preference: Option<String>,
+    turbo_off: bool,
+    on_battery: bool,
+    /// power-profiles-daemon is there to change the preference with.
+    has_modes: bool,
+}
+
+impl Processor {
+    fn read(root: &Path) -> Processor {
+        let read = |path: &str| fs::read_to_string(root.join(path)).map(|t| t.trim().to_string()).ok();
+        let cpu = |file: &str| read(&format!("sys/devices/system/cpu/{file}"));
+        let supplies: Vec<(String, bool)> = fs::read_dir(root.join("sys/class/power_supply"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let read = |file| fs::read_to_string(e.path().join(file)).unwrap_or_default().trim().to_string();
+                // A wireless mouse has a battery too.
+                (read("scope") != "Device").then(|| (read("type"), read("online") == "1"))
+            })
+            .collect();
+        Processor {
+            driver: cpu("cpufreq/policy0/scaling_driver").unwrap_or_default(),
+            governor: cpu("cpufreq/policy0/scaling_governor").unwrap_or_default(),
+            preference: cpu("cpufreq/policy0/energy_performance_preference"),
+            turbo_off: cpu("intel_pstate/no_turbo").as_deref() == Some("1")
+                || cpu("cpufreq/boost").as_deref() == Some("0"),
+            on_battery: supplies.iter().any(|(kind, _)| kind == "Battery")
+                && !supplies.iter().any(|(kind, online)| kind != "Battery" && *online),
+            has_modes: root.join("usr/bin/powerprofilesctl").exists(),
+        }
+    }
+
+    fn suggest(&self, list: &mut Vec<Suggestion>) {
+        let mut add = |id, kind, title: &str, setting: &str, now: &str, suggested: &str, why, try_it: &str| {
+            list.push(Suggestion {
+                id, kind, title: title.into(), setting: setting.into(), now: now.into(),
+                suggested: suggested.into(), why, try_it: Some(try_it.into()),
+            })
+        };
+        // On these two it only means that the hardware picks the speed.
+        let picks_itself = self.preference.is_some() || self.driver == "intel_pstate";
+        if self.governor == "powersave" && !picks_itself {
+            add("governor", Kind::Likely, "Let the processor speed up", "scaling_governor", "powersave", "schedutil",
+                "With this driver, powersave holds the processor at its lowest speed whatever \
+                 there is to do. schedutil follows the work.",
+                "echo schedutil | sudo tee /sys/devices/system/cpu/cpufreq/policy*/scaling_governor");
+        }
+        if self.turbo_off {
+            let file = if self.driver == "intel_pstate" { "echo 0 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo" }
+                else { "echo 1 | sudo tee /sys/devices/system/cpu/cpufreq/boost" };
+            add("turbo", Kind::Try, "Allow turbo speeds", "turbo", "off", "on",
+                "Short bursts, such as opening a program, then run well above the base speed. It \
+                 makes more heat, so leave it off if someone turned it off for that.", file);
+        }
+        if !self.on_battery && self.preference.as_deref() == Some("power") {
+            let how = if self.has_modes { "powerprofilesctl set balanced" }
+                else { "echo balance_performance | sudo tee /sys/devices/system/cpu/cpufreq/policy*/energy_performance_preference" };
+            add("power-mode", Kind::Choice, "Save power while plugged in?", "power mode", "power-saver", "balanced",
+                "On a 12-core laptop, drawing a window took about 9 ms in power-saver mode, 6 in \
+                 balanced and 4 in performance mode. Faster modes use more power and may run the \
+                 fan.", how);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -124,6 +197,7 @@ impl Machine {
             },
             slow_disk: system_disk.is_some_and(|d| is_slow(root, &d)),
             thrash_guard: number("sys/kernel/mm/lru_gen/min_ttl_ms"),
+            processor: Processor::read(root),
         })
     }
 
@@ -187,6 +261,7 @@ impl Machine {
 
     /// Suggestions that do not depend on the kind of swap.
     fn common(&self, list: &mut Vec<Suggestion>) {
+        self.processor.suggest(list);
         const LIMIT: u64 = 256 << 20;
         if self.slow_disk && self.dirty_limit > 2 * LIMIT {
             list.push(Suggestion {
@@ -222,7 +297,14 @@ impl Machine {
 
 /// Print it all. `short` is the share of time some program waited for memory on a
 /// typical recorded day, if any are recorded.
-pub fn show(machine: &Machine, short: Option<f64>) {
+pub fn show(machine: &Machine, history: &crate::history::History) {
+    let short = history.memory_waits();
+    let p = &machine.processor;
+    if !p.governor.is_empty() {
+        let set = p.preference.as_ref().unwrap_or(&p.governor);
+        let turbo = if p.turbo_off { ", no turbo" } else { "" };
+        say!("Speed    {}, set to {set}{turbo}, on {}", p.driver, if p.on_battery { "battery" } else { "mains power" });
+    }
     say!("Memory   {}", crate::bytes(machine.ram));
     if machine.swaps.is_empty() {
         say!("Swap     none");
@@ -240,7 +322,7 @@ pub fn show(machine: &Machine, short: Option<f64>) {
     if let Some(short) = short {
         say!("Waiting  {:.1}% of the time on a typical day, some program waited for memory", short * 100.0);
         if short < 0.02 && machine.ram > SMALL {
-            say!("\nMemory is rarely short here, so expect little from any of this.");
+            say!("\nMemory is rarely short here, so expect little from the memory settings.");
         }
     }
 
@@ -317,6 +399,7 @@ mod tests {
             dirty_limit: ram_gib * GIB / 5,
             slow_disk: false,
             thrash_guard: Some(0),
+            processor: Processor::default(),
         }
     }
 
@@ -352,6 +435,20 @@ mod tests {
         swap.zram.as_mut().unwrap().algorithm = "lz4".into();
         let m = Machine { swappiness: 180, ..machine(32, vec![swap]) };
         assert_eq!(ids(&m), [""; 0]);
+    }
+
+    #[test]
+    fn processor_settings() {
+        let ids = |p: Processor| {
+            let mut list = vec![];
+            p.suggest(&mut list);
+            list.iter().map(|s| s.id).collect::<Vec<_>>()
+        };
+        let old = Processor { driver: "acpi-cpufreq".into(), governor: "powersave".into(), ..Default::default() };
+        assert_eq!(ids(Processor { turbo_off: true, ..old.clone() }), ["governor", "turbo"]);
+        let new = Processor { driver: "intel_pstate".into(), preference: Some("power".into()), ..old };
+        assert_eq!(ids(new.clone()), ["power-mode"]);
+        assert_eq!(ids(Processor { on_battery: true, ..new }), [""; 0]);
     }
 
     #[test]

@@ -11,6 +11,7 @@ macro_rules! say {
 mod bench;
 mod catalog;
 mod config;
+mod cores;
 mod focus;
 mod history;
 mod plan;
@@ -70,7 +71,13 @@ enum Command {
         #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u32).range(1..))]
         after: u32,
     },
-    /// Suggest memory and swap settings to try, with reasons
+    /// Show how fast each core is, how often heat slows it, and what it does
+    Cores {
+        /// Time each core now, instead of once a day while recording
+        #[arg(long)]
+        measure: bool,
+    },
+    /// Suggest processor, memory and swap settings to try, with reasons
     Tune {
         /// Print what was found and suggested as JSON
         #[arg(long)]
@@ -89,8 +96,8 @@ enum Command {
     Quiet(quiet::Quiet),
     /// Keep the program you are using smooth while others work
     ///
-    /// When a program you aren't using takes a quarter of the processor or more, it gets
-    /// only what the rest leave and stays off the fastest cores, until you switch to it. Programs with sound are left alone.
+    /// The program you are using gets most of the processor when it asks for it, on fast
+    /// cores that it shares with nothing else. Others get all that it leaves.
     Focus {
         #[command(subcommand)]
         command: focus::Focus,
@@ -117,7 +124,6 @@ fn main() {
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Quiet(options) => return quiet::run(options),
-        Command::Focus { command } => return focus::run(command, cli.state.as_deref()),
         Command::QuietInside { console, shell, command } => {
             std::process::exit(quiet::inside(console, shell, &command)?)
         }
@@ -128,6 +134,9 @@ fn run(cli: Cli) -> Result<()> {
         Some(dir) => dir.clone(),
         None => user_dir("XDG_STATE_HOME", ".local/state")?.join("whittle"),
     };
+    if let Command::Focus { command } = cli.command {
+        return focus::run(command, cli.state.as_deref(), &state);
+    }
     if let Command::Bench { command } = cli.command {
         return bench::run(command, &state);
     }
@@ -137,7 +146,7 @@ fn run(cli: Cli) -> Result<()> {
             let all = serde_json::json!({ "machine": machine, "suggestions": machine.suggest() });
             say!("{}", serde_json::to_string_pretty(&all)?);
         } else {
-            tune::show(&machine, History::load(&state)?.memory_waits());
+            tune::show(&machine, &History::load(&state)?);
         }
         return Ok(());
     }
@@ -150,6 +159,19 @@ fn run(cli: Cli) -> Result<()> {
             sample.hardware.len(),
             history.modules.len()
         );
+        // Only when it would disturb nobody, or be disturbed itself.
+        let timed = history.days.get(&(sample.time / DAY)).is_some_and(|d| d.cores.values().any(|c| c.speed.is_some()));
+        if cli.root == std::path::Path::new("/") && !timed && idle() {
+            History::record_speeds(&state, sample.time, &cores::measure(&cores::read(&cli.root))?)?;
+            say!("Timed each core, as once a day.");
+        }
+        return Ok(());
+    }
+    if let Command::Cores { measure } = cli.command {
+        if measure {
+            History::record_speeds(&state, sample::now()?, &cores::measure(&cores::read(&cli.root))?)?;
+        }
+        cores::show(&cli.root, &History::load(&state)?);
         return Ok(());
     }
 
@@ -186,6 +208,14 @@ fn run(cli: Cli) -> Result<()> {
         _ => unreachable!("handled above"),
     }
     Ok(())
+}
+
+/// Under a quarter of the processor was busy over the last minute.
+fn idle() -> bool {
+    let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    let load: Option<f64> = load.split_whitespace().next().and_then(|l| l.parse().ok());
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    load.is_some_and(|l| l < cores as f64 / 4.0)
 }
 
 fn status(root: &std::path::Path, history: &History, config: &Config) -> Result<()> {

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Checks `whittle focus` with real systemd units, a stand-in for the desktop, and programs
 # of its own in a slice of their own, so nothing of yours is touched. Keeps a third of the
-# processor busy for about 40 seconds. Needs a systemd user session and python.
+# processor busy for about half a minute. Needs a systemd user session and python.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 cargo build --release --quiet || exit 1
@@ -29,7 +29,6 @@ within() { # seconds, then a command
 }
 places() { taskset -cp "$1" 2>/dev/null | sed 's/.*: //'; }
 placed() { [ "$(places "$1")" = "$2" ]; }
-not_placed() { ! placed "$@"; }
 all=$(places $$)
 forgotten() { [ ! -e "$lab/whittle-focus.json" ]; }
 on() { sc is-active --quiet wt-watch; }
@@ -46,74 +45,121 @@ watch() {
         -- "$whittle" --state "$lab" focus watch --slice "$slice"
 }
 
-start wt-window sleep 300
-start wt-other bash "$lab/busy.sh"
-start wt-weighted --property=CPUWeight=300 bash "$lab/busy.sh"
+threads_of() { cat "/sys/fs/cgroup$(sc show --property=ControlGroup --value "$1")/cgroup.threads"; }
+# Whether every thread in a unit may use every core, or only the fast ones.
+free() { for t in $(threads_of "$1"); do placed "$t" "$all" || return 1; done; }
+fast=$(python3 - <<'PY'
+import glob, os, re
+speed = {}
+for f in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq"):
+    speed[int(re.search(r"cpu(\d+)/", f)[1])] = int(open(f).read())
+mine = os.sched_getaffinity(0)
+print(*sorted(c for c in speed if c in mine and speed[c] >= 0.85 * max(speed.values())) or sorted(mine))
+PY
+)
+on_fast() { for t in $(threads_of "$1"); do
+    python3 -c "import os,sys; sys.exit(os.sched_getaffinity($t) != set(map(int, '$fast'.split())))" || return 1; done; }
+# Whether every process in a unit carries a mark, or none does.
+marks() {
+    python3 - "$(threads_of "$1" | xargs)" <<'PY'
+import ctypes, sys
+libc, marks = ctypes.CDLL(None), set()
+for thread in map(int, sys.argv[1].split()):
+    mark = ctypes.c_ulong(0)
+    if libc.prctl(62, 0, thread, 0, ctypes.byref(mark)) == 0: marks.add(mark.value)
+print(*marks)
+PY
+}
+unmarked() { [ "$(marks "$1")" = 0 ]; }
+marked() { local m; m=$(marks "$1"); [ -n "$m" ] && [[ " $m " != *" 0 "* ]] && [[ $m != *" "* ]]; }
+if python3 -c 'import ctypes,sys; sys.exit(ctypes.CDLL(None).prctl(62, 1, 0, 0, 0))'; then can_mark=1; else can_mark=; echo "No core scheduling here, so the marks are not checked."; fi
+mark_check() { if [ $can_mark ]; then check "$@"; fi; }
+
+start wt-window bash -c 'sleep 300 & wait'
+start wt-calm --property=CPUWeight=300 sleep 300
 use "$(pid wt-window)"
 python3 tests/focus/desktop.py "$lab" 2>"$lab/errors" & desktop=$!
 within 5 test -S "$lab/niri.sock"
 watch
 
-echo "=== work in the background"
-check "it is held back" within 6 is wt-other.service idle
-check "so is one with a share of its own" within 6 is wt-weighted.service idle
-check "the program in use is not" is wt-window.service "[not set]"
-threads_of() { cat "/sys/fs/cgroup$(sc show --property=ControlGroup --value "$1")/cgroup.threads"; }
-# Whether every thread in a unit may use every core, or none may.
-free() { for t in $(threads_of "$1"); do placed "$t" "$all" || return 1; done; }
-kept_off() { for t in $(threads_of "$1"); do not_placed "$t" "$all" || return 1; done; }
-check "and leaves the fastest cores free" within 3 kept_off wt-other.service
-check "the program in use may use every core" free wt-window.service
-use 0; sleep 0.5
-check "opening a menu changes nothing" is wt-other.service idle
-use "$(pid wt-other)"
-check "switching to it lets it go at once" within 1 is wt-other.service "[not set]"
-sleep 3
-check "and it may use every core again" within 1 free wt-other.service
-check "it stays free while used" is wt-other.service "[not set]"
-check "the other is still held back" is wt-weighted.service idle
-use "$(pid wt-window)"
-check "leaving it holds it back again" within 6 is wt-other.service idle
+echo "=== nothing else to do"
+check "the program in use goes first" within 1 is wt-window.service 10000
+sleep 1.2
+mark_check "and shares its core, since nobody is in its way" unmarked wt-window.service
 
-echo "=== a program that ends while held back"
+echo "=== work in the background"
+start wt-other bash "$lab/busy.sh"
+mark_check "now it shares its core with nobody" within 3 marked wt-window.service
+check "and stays on the fast ones" within 2 on_fast wt-window.service
+check "the work is not held back" is wt-other.service "[not set]"
+mark_check "or marked" unmarked wt-other.service
+check "and may use every core" free wt-other.service
+use 0; sleep 0.6
+check "opening a menu changes nothing" is wt-window.service 10000
+
+echo "=== turning to another"
+use "$(pid wt-calm)"
+check "it goes first at once" within 1 is wt-calm.service 10000
+mark_check "and is marked at once" within 1 marked wt-calm.service
+check "the one before has its old share" within 1 is wt-window.service "[not set]"
+mark_check "and no mark" within 1 unmarked wt-window.service
+check "and may use every core" free wt-window.service
+use "$(pid wt-other)"
+check "a share of its own comes back" within 1 is wt-calm.service 300
+mark_check "one that is busy itself is marked" within 2 marked wt-other.service
+check "but may use every core" within 2 free wt-other.service
 sc stop wt-other
-check "it is forgotten" within 4 bash -c "! grep -q wt-other '$lab/whittle-focus.json'"
+use "$(pid wt-window)"
+
+echo "=== a program that ends while in use"
+start wt-brief sleep 300; use "$(pid wt-brief)"
+within 1 is wt-brief.service 10000
+sc stop wt-brief; use "$(pid wt-window)"
+check "it is forgotten" within 2 bash -c "! grep -q wt-brief '$lab/whittle-focus.json'"
 check "watching goes on" on
 
 echo "=== whittle is killed"
+start wt-other bash "$lab/busy.sh"
+use "$(pid wt-calm)"
+if [ $can_mark ]; then within 3 marked wt-calm.service; fi
+within 2 on_fast wt-calm.service
 sc kill --signal=KILL wt-watch
-check "what was held back may use every core" within 5 free wt-weighted.service
-check "the share of its own is back" within 5 is wt-weighted.service 300
+check "the share of its own is back" within 5 is wt-calm.service 300
+mark_check "the mark is gone" within 2 unmarked wt-calm.service
+check "it may use every core" within 2 free wt-calm.service
 check "nothing is left behind" within 5 forgotten
-sc stop wt-weighted
 
-echo "=== a build in the terminal in use"
-# The terminal starts a shell that is a program of its own, as kitty does.
-start wt-terminal bash -c "systemd-run --user --quiet --scope --slice=$slice --unit=wt-shell nice bash '$lab/busy.sh'"
+echo "=== a shell in the terminal in use"
+# The terminal starts a shell that is a program of its own, as kitty does. That starts
+# something that is then cut loose from it.
+start wt-terminal bash -c "systemd-run --user --quiet --scope --slice=$slice --unit=wt-shell bash -c 'sleep 4; setsid sleep 300 & sleep 300'"
 use "$(pid wt-terminal)"
 within 5 sc is-active --quiet wt-shell.scope
 watch
-sleep 4
-check "it is left alone" is wt-shell.scope "[not set]"
+check "the shell goes first too" within 2 is wt-shell.scope 10000
+mark_check "and is marked too" within 3 marked wt-shell.scope
+sleep 3
 use "$(pid wt-window)"
-check "until you turn to something else" within 6 is wt-shell.scope idle
+mark_check "nothing it started keeps the mark" within 2 unmarked wt-shell.scope
+check "or its place" within 2 free wt-shell.scope
 sc stop wt-shell.scope wt-terminal 2>/dev/null
 
 if command -v pw-cat pw-dump >/dev/null && pw-dump >/dev/null 2>&1; then
     echo "=== a program with sound"
     # Plays silence.
-    start wt-call bash -c "bash '$lab/busy.sh' & exec pw-cat -p --raw --format s16 --rate 48000 --channels 2 /dev/zero"
-    sleep 7
-    check "it is left alone" is wt-call.service "[not set]"
+    start wt-call pw-cat -p --raw --format s16 --rate 48000 --channels 2 /dev/zero
+    check "it goes first as well" within 7 is wt-call.service 10000
+    mark_check "but has no mark" unmarked wt-call.service
     sc stop wt-call
 fi
 
 echo "=== the desktop ends"
-start wt-last bash "$lab/busy.sh"
-within 6 is wt-last.service idle
+within 3 on_fast wt-window.service
 kill $desktop
 check "whittle ends too" within 5 off
-check "and lets go" within 5 is wt-last.service "[not set]"
+check "the share is back" within 5 is wt-window.service "[not set]"
+mark_check "the mark is gone" unmarked wt-window.service
+check "it may use every core" free wt-window.service
 check "nothing is left behind" forgotten
 
 if [ $failed = 0 ]; then echo "=== all passed"; else

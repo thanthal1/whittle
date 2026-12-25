@@ -26,7 +26,8 @@ sent anywhere.
 | `whittle status` | Shows what it has learned, and how much time was lost waiting on CPU, memory and disk |
 | `whittle plan` | Shows which modules could be blocked. `--list` names them, `--json` gives every reason |
 | `whittle why <module>` | Explains one module. Also takes an alias or a hardware ID |
-| `whittle tune` | Suggests memory and swap settings to try, and why. Changes nothing |
+| `whittle cores` | Shows how fast each core proves to be, how often heat slows it, and what it does |
+| `whittle tune` | Suggests processor, memory and swap settings to try, and why. Changes nothing |
 | `whittle focus on` | Keeps the program you are using smooth while others work. See below |
 | `whittle backtest` | Replays the past: what would blocking have broken, had it started after a week? |
 
@@ -42,6 +43,9 @@ systemctl --user enable --now whittle-record.timer
 
 A module that is loaded and unloaded again between two samples is missed.
 
+Once a day, when little is going on, it also times each core for half a second. Cores that are
+rated the same can still differ, and `whittle cores` points out any that prove faster.
+
 ## Keep the program in use smooth
 
 ```bash
@@ -50,32 +54,31 @@ whittle focus status    # what is held back right now
 whittle focus off
 ```
 
-When a program you aren't using takes a quarter of the processor or more for two seconds,
-whittle holds it back: it gets what the others leave, and stays off one or two of the
-fastest cores. Switch to it and it is let go at once.
+The program you are using goes first:
 
-On a 12-core laptop, a window drawing 60 frames a second beside a job that kept every core
-busy (`tests/focus-speed.sh`, middle of three or four rounds each):
+- It gets a hundred times the usual share of the processor, from the moment you turn to it.
+- While others are busy, nothing else runs on the other half of its core, and it stays on
+  the fast cores. A program that is busy itself may use them all.
 
-| | Late frames, off | On | The job took |
-|---|---|---|---|
-| Power-saver mode | 92% | 21%, or 9% once it has reacted | 12% longer |
-| Performance mode | 75% | 12%, or 0% once it has reacted | 22% longer |
+Nothing is held back: others get all that it leaves. On a 12-core laptop, a window drawing 60
+frames a second beside a job that kept every core busy (`tests/focus-speed.sh`, middle of
+three or four rounds each):
 
-Beside a lighter compile there was nothing to gain: 3% came late either way, and the
-compile took 5% longer.
+| | Late frames: nothing | KDE's booster | `whittle focus` | The job took |
+|---|---|---|---|---|
+| Power-saver mode | 89% | 93% | **7%**, or 1% once it has reacted | 3% longer |
+| Performance mode | 70% | **0%** | 1.6% | 7% longer |
 
-**Other tools can be the better choice.** KDE's foreground booster and System76 Scheduler
-only give the program in use a bigger share. In performance mode that alone was enough: 0%
-came late from the first moment, and the job lost next to nothing. In power-saver mode it
-did nothing, with over 90% still late. See
-[docs/DESIGN.md](docs/DESIGN.md#compared-with-other-tools).
+Beside a lighter compile there is little to gain: 3% came late without it and 2% with it, and
+the compile took 6% longer. How this was arrived at, and how other tools compare, is in
+[docs/DESIGN.md](docs/DESIGN.md#the-program-in-use-focus).
 
-- **Left alone:** the program in use and everything it started, such as a build in the
-  terminal you are watching, and anything playing or recording sound.
+- **Everything you started from it counts as well,** such as a build in the terminal you are
+  watching. Programs playing or recording sound get the same share.
 - **Undone** when it stops for any reason, even if it is killed. It needs no root.
 - **Only on the niri desktop so far.** It has to know which window is in use.
-- **Only your own programs.** System services, such as Docker containers, are not held back.
+- **Some desktops start every program in one group,** and then those share the bigger share
+  too. The rest still works.
 
 To have it on whenever you log in:
 

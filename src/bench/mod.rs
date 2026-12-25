@@ -1,7 +1,7 @@
 //! Compares two setups by running the same small jobs under each, in turns.
 
 mod stats;
-mod workload;
+pub mod workload;
 
 use crate::{quiet, sample};
 use anyhow::{bail, ensure, Context, Result};
@@ -60,7 +60,12 @@ pub enum Bench {
     Worker { workload: Workload, #[arg(long, default_value_t = BOX)] memory: usize },
     /// Act like a program drawing 60 frames a second, for as long as another one runs
     #[command(hide = true)]
-    Frames { beside: u32 },
+    Frames {
+        beside: u32,
+        /// Let nothing else use the other half of its core meanwhile
+        #[arg(long)]
+        alone: bool,
+    },
 }
 
 #[derive(Args)]
@@ -121,7 +126,12 @@ pub fn run(command: Bench, state: &Path) -> Result<()> {
             say!("{:e}", workload.run(state, memory)?);
             Ok(())
         }
-        Bench::Frames { beside } => {
+        Bench::Frames { beside, alone } => {
+            if alone {
+                // SAFETY: only asks for a mark on this process.
+                let failed = unsafe { libc::prctl(libc::PR_SCHED_CORE, libc::PR_SCHED_CORE_CREATE, 0, 1, 0) };
+                ensure!(failed == 0, "core scheduling: {}", std::io::Error::last_os_error());
+            }
             let frames = workload::frames(|| Path::new("/proc").join(beside.to_string()).exists());
             ensure!(!frames.is_empty(), "process {beside} is not running");
             let mut took: Vec<f64> = frames.iter().map(|(_, took)| *took).collect();

@@ -37,6 +37,17 @@ pub struct Day {
     pub stalls: Stalls,
     pub min_available_kb: u64,
     pub max_swap_kb: u64,
+    /// By the first processor in each core.
+    #[serde(default)]
+    pub cores: BTreeMap<usize, CoreDay>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct CoreDay {
+    /// Milliseconds slowed by heat.
+    pub heat: u64,
+    /// Against the fastest, if they were timed that day.
+    pub speed: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +55,8 @@ struct Last {
     boot_id: String,
     uptime: u64,
     stalls: Stalls,
+    #[serde(default)]
+    heat: BTreeMap<usize, u64>,
 }
 
 impl History {
@@ -67,12 +80,27 @@ impl History {
 
     /// Add a sample to the file in `dir`, creating it if needed.
     pub fn record(dir: &Path, sample: &Sample) -> Result<History> {
+        History::update(dir, |history| history.add(sample))
+    }
+
+    /// Note how fast each core proved to be.
+    pub fn record_speeds(dir: &Path, time: u64, speeds: &BTreeMap<usize, f64>) -> Result<History> {
+        History::update(dir, |history| {
+            history.version = VERSION;
+            let day = history.days.entry(time / DAY).or_default();
+            for (core, speed) in speeds {
+                day.cores.entry(*core).or_default().speed = Some(*speed);
+            }
+        })
+    }
+
+    fn update(dir: &Path, change: impl FnOnce(&mut History)) -> Result<History> {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         // Two recorders at once would lose one another's samples.
         let lock = File::create(dir.join("lock"))?;
         lock.lock()?;
         let mut history = History::load(dir)?;
-        history.add(sample);
+        change(&mut history);
         // Replaced in one step, so a crash leaves the old file and not half of one.
         let tmp = dir.join("history.json.new");
         let mut file = File::create(&tmp)?;
@@ -114,8 +142,19 @@ impl History {
         day.stalls.cpu += stalls.cpu;
         day.stalls.memory += stalls.memory;
         day.stalls.io += stalls.io;
-        self.last =
-            Some(Last { boot_id: s.boot_id.clone(), uptime: s.uptime, stalls: s.stalls });
+        for (core, heat) in &s.heat {
+            let earlier = match &self.last {
+                Some(l) if l.boot_id == s.boot_id => l.heat.get(core).copied().unwrap_or(0),
+                _ => 0,
+            };
+            day.cores.entry(*core).or_default().heat += heat.saturating_sub(earlier);
+        }
+        self.last = Some(Last {
+            boot_id: s.boot_id.clone(),
+            uptime: s.uptime,
+            stalls: s.stalls,
+            heat: s.heat.clone(),
+        });
     }
 
     /// The history as it stood at the end of `day`.
@@ -133,6 +172,30 @@ impl History {
             days: self.days.range(..=day).map(|(d, v)| (*d, v.clone())).collect(),
             last: None,
         }
+    }
+
+    /// Each core's speed on the middle one of the days they were timed.
+    pub fn core_speeds(&self) -> BTreeMap<usize, f64> {
+        let mut all: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+        for (core, day) in self.days.values().flat_map(|d| &d.cores) {
+            all.entry(*core).or_default().extend(day.speed);
+        }
+        all.into_iter()
+            .filter(|(_, speeds)| !speeds.is_empty())
+            .map(|(core, mut speeds)| {
+                speeds.sort_by(f64::total_cmp);
+                (core, speeds[speeds.len() / 2])
+            })
+            .collect()
+    }
+
+    /// Milliseconds that heat slowed each core, over all recorded days.
+    pub fn core_heat(&self) -> BTreeMap<usize, u64> {
+        let mut all = BTreeMap::new();
+        for (core, day) in self.days.values().flat_map(|d| &d.cores) {
+            *all.entry(*core).or_insert(0) += day.heat;
+        }
+        all
     }
 
     /// The share of time some program waited for memory, on the middle one of all days.
@@ -187,6 +250,22 @@ mod tests {
         h.add(&sample(DAY + 900, "b", 30, 5, &[]));
         let day = &h.days[&1];
         assert_eq!((day.samples, day.covered, day.stalls.memory), (3, 190, 75));
+    }
+
+    #[test]
+    fn follows_each_core() {
+        let mut h = History::default();
+        let with = |time, boot, heat| Sample { heat: BTreeMap::from([(0, heat)]), ..sample(time, boot, 1, 0, &[]) };
+        h.add(&with(DAY, "a", 100));
+        h.add(&with(2 * DAY, "a", 150));
+        h.add(&with(2 * DAY + 60, "b", 7));
+        assert_eq!((h.days[&1].cores[&0].heat, h.days[&2].cores[&0].heat), (100, 57));
+        assert_eq!(h.core_heat()[&0], 157);
+        assert!(h.core_speeds().is_empty());
+        for (day, speed) in [(1, 0.9), (2, 1.0), (3, 0.95)] {
+            h.days.entry(day).or_default().cores.entry(0).or_default().speed = Some(speed);
+        }
+        assert_eq!(h.core_speeds()[&0], 0.95);
     }
 
     #[test]

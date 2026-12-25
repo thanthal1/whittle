@@ -165,7 +165,7 @@ First look on 2026-12-24, **one round, desktop in use, so not proof**:
 Known limits: the pages are made up, the graphics are drawn by the processor, there is no
 systemd in the machine, and the processor is faster than a cheap one.
 
-## Background work: `focus`
+## The program in use: `focus`
 
 Not one of the stages above, since it adjusts while you work and there is nothing to learn
 first. The question was whether it clearly beats leaving the kernel to it.
@@ -189,20 +189,11 @@ Beside only six compressors, one free core still left 14 to 16% late and two lef
   work also slows the other thread of its core. A frame made of plain multiplication was
   2.4 times slower on a slow core, and one made of shifts no slower at all, so the test now
   draws with sorting, text and lookups.
-- systemd sets the share. Its user session may not use the `cpuset` controller, so threads
-  are moved one by one. New ones inherit their place.
-- `focus` and `undo` recognise what they moved by its exact set of cores.
 
-Known limits:
+So the first version held background work back: idle, and off two fast cores. The next
+section is why it no longer does.
 
-- It takes two seconds to react.
-- The work held back stays off those cores even while you only read.
-- A program started inside one that is held back may count fewer cores.
-- Two windows side by side: only the one with the focus counts as in use.
-- Measured on one laptop, with a made-up window. No game or browser yet.
-- Disk and memory are not limited, only the processor.
-
-`tests/focus.sh` checks it with real units and a stand-in for the desktop.
+`tests/focus.sh` checks `focus` with real units and a stand-in for the desktop.
 
 ### Compared with other tools
 
@@ -219,17 +210,17 @@ frames and the time the job took, as the middle of three or four rounds in rotat
 | uresourced's AppBoost: 3 times the share | 95%, 11.1 s | not measured | 1%, 6.4 s |
 | System76 Scheduler: background at nice 6 | 95%, 10.8 s | 0.4%, 7.7 s | 2%, 6.5 s |
 | The same, and two fast cores free | **2%, 12.5 s** | 0%, 10.3 s | 0%, 7.4 s |
-| `whittle focus` | 21%, 11.9 s | 12%, 9.5 s | 18%, 6.9 s |
-| `whittle focus`, not counting the first 3 s | 9% | 0% | 0% |
+| The first `whittle focus` | 21%, 11.9 s | 12%, 9.5 s | 18%, 6.9 s |
+| The first `whittle focus`, not counting the first 3 s | 9% | 0% | 0% |
 
 - **A share is enough when a frame fits in what is left of a core.** The other thread of the
   core stays busy, so each frame takes about twice as long as with the core to itself: 8 or
   11 ms instead of 4 or 5, still within the 16.7 allowed. In power-saver mode it was 23
   instead of 9, which no share can mend.
-- So keeping cores free is for a slow processor, a program that needs most of each frame, or
-  a screen faster than 60 Hz. Elsewhere it only costs the job 7 to 32%. (The faster screen is worked out, not measured.)
+- So keeping cores free is for a slow processor, or a program that needs most of each frame.
+  Elsewhere it only costs the job 7 to 32%.
 - **The others act at once.** They favour the program in use before anything goes wrong,
-  while `focus` waits until it sees a busy one, which took 2.3 seconds every time.
+  while the first `focus` waited until it saw a busy one, which took 2.3 seconds every time.
 - On a desktop in use, a round now and then is bad (up to 19% late) with any setup that keeps
   cores free. Marking the background work idle is not why: at a merely lower priority it
   happened as well.
@@ -241,6 +232,71 @@ scheduler, but through files that current kernels no longer have.
 
 `tests/own-session.sh` runs a test in a session of its own, which is what lets this one work
 under `whittle quiet`.
+
+### What it does now
+
+KDE's share acts at once and costs the job nothing, but failed in power-saver mode because
+the other half of the core stayed busy, or the program landed on a slow core. Each remedy
+was measured on top of that share, in power-saver mode, three rounds each:
+
+| On top of 100 times the share | Late frames | The job took |
+|---|---|---|
+| nothing | 92% | 7.2 s |
+| core scheduling: no one else on its core while it runs | 90% | 7.0 s |
+| on fast cores only | 92% | 7.3 s |
+| **core scheduling, on fast cores only** | **0.5%** | **7.2 s** |
+| the job off one fast core | 5% | 7.4 s |
+| the job off two fast cores | 0.2% | 8.4 s |
+
+Neither remedy does anything alone: without the first it shares a fast core, and without the
+second it has a slow one to itself. Together they do as well as setting two cores aside, and
+the job keeps those whenever the program rests.
+
+As a finished program, which has to notice the job first:
+
+| | Kernel alone | KDE's share | `whittle focus` |
+|---|---|---|---|
+| Power-saver | 89%, 7.5 s | 93%, 7.4 s | 7%, 7.7 s |
+| Performance | 70%, 5.1 s | 0%, 5.2 s | 1.6%, 5.5 s |
+
+- The share is set the moment you turn to a program. The rest waits until others take a
+  quarter of the processor, which it sees within a quarter to half of a second.
+- A program that takes a quarter itself is not kept on the fast cores, or a build in the
+  terminal in use would lose the slow ones. One started while it is kept there may still
+  count fewer cores.
+- Marks and places are inherited, also by what a program cuts loose. The mark is how all of
+  them are found again when it ends.
+- It takes about 0.3% of one core.
+
+Known limits:
+
+- Beside a compile that leaves room, it costs the compile 6% for almost nothing.
+- Programs in one unit count as one for the share. Some desktops start everything in one.
+- Two windows side by side: only the one with the focus counts as in use.
+- Measured on one laptop, with a made-up window. No game or browser yet.
+- Where all cores are alike, or run one thread each, the parts that do not apply are left
+  out. That has not been measured.
+
+## Cores
+
+`record` times each core once a day, when under a quarter of the processor is busy: the same
+work on each in turns, three times 0.2 seconds. It also adds up how long heat slowed each.
+`focus` goes by the measured speeds, and by the rating until there are any.
+
+The first look, on 2026-12-25: the four fast cores of the i7-1260P were within 1 to 3% of
+each other and the slow ones at 71 to 73%, so it has no golden core. Heat had slowed the fast
+cores 21, 29, 50 and 46 times since startup, so the last two run hotter.
+
+Looked at, and left alone:
+
+| | Why |
+|---|---|
+| Governor and turbo | `tune` suggests a change only where they hold the processor back |
+| Energy preference | A choice between speed and power. `tune` mentions it on mains power |
+| Interrupts | Spread out already here, at under 200 a second for each core. `cores` shows them |
+| Pinning to a golden core | None found, and the kernel already prefers those rated higher |
+| Switching off the second threads | Core scheduling gives the gain without losing them for good |
+| Holding a speed or limit | The hardware picks its own speed. The share of it is what was missing |
 
 ## Stage 4: blocking
 

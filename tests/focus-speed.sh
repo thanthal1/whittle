@@ -15,7 +15,7 @@
 #   system76        what System76 Scheduler 2.0.2 sets by default: background work gets a lower
 #                   priority, and compilers a much lower one
 #   system76-cores  the same, and the job stays off the cores that whittle would keep free
-#   idle-cores      marked idle and off those cores, which is `whittle focus` with no time to react
+#   idle-cores      marked idle and off those cores, as the first `whittle focus` did
 #
 # The other tools are not run, only their settings, and those from the first moment. Real ones
 # would need root and would change the rest of the desktop too. The programs here are the
@@ -56,14 +56,14 @@ case $job in
         # Programs, since that is what fills a disk image or a backup.
         { find /usr/lib -maxdepth 1 -name '*.so*' -type f -readable -print0 | sort -z |
             xargs -0 cat 2>/dev/null || true; } | head -c 24M >"$lab/data"
-        work=(sh -c "seq $(($(nproc) * 3)) | xargs -P$(nproc) -I{} zstd -q -9 -f '$lab/data' -o /dev/null")
+        work=(sh -c "seq $(($(nproc) * ${EACH:-3})) | xargs -P$(nproc) -I{} zstd -q -9 -f '$lab/data' -o /dev/null")
         lower=(--property=Nice=6) ;;
     *) echo "No such job: $job" >&2; exit 1 ;;
 esac
 lower+=(--property=IOSchedulingClass=idle)
 
 # The same cores as `keep_free` in src/focus.rs picks, given as the ones left over.
-rest=$(python3 - <<'PY'
+{ read -r rest; read -r rest1; read -r fast; } < <(python3 - <<'PY'
 import glob, re
 cores = {}
 for folder in glob.glob("/sys/devices/system/cpu/cpu[0-9]*"):
@@ -74,12 +74,13 @@ for folder in glob.glob("/sys/devices/system/cpu/cpu[0-9]*"):
     cores.setdefault(core, []).append((-speed, cpu))
 order = sorted(cores.values(), key=min)
 free = min(2, max(1, len(order) // 6)) if len(order) > 1 else 0
-print(*sorted(cpu for core in order[free:] for _, cpu in core))
+for left in (order[free:], order[1:], [c for c in order if min(c)[0] == min(order[0])[0]]):
+    print(*sorted(cpu for core in left for _, cpu in core))
 PY
 )
 
 one() {
-    local behind=() front=() begun build
+    local behind=() front=() alone=() begun build
     rm -rf "$out" "$lab/frames"
     case $1 in
         off) ;;
@@ -88,6 +89,13 @@ one() {
                 --property=ExecStopPost="$whittle --state $lab focus undo" \
                 -- "$whittle" --state "$lab" focus watch --slice "$slice" ;;
         idle-cores) behind=(--property=CPUWeight=idle --property=CPUAffinity="$rest") ;;
+        # The share of `kde`, and: nothing beside it on its core, or on fast cores only, or
+        # both, or the job kept off two cores or one.
+        share-alone) front=(--property=CPUWeight=10000); alone=(--alone) ;;
+        share-fast) front=(--property=CPUWeight=10000 --property=CPUAffinity="$fast") ;;
+        share-alone-fast) front=(--property=CPUWeight=10000 --property=CPUAffinity="$fast"); alone=(--alone) ;;
+        share-cores) front=(--property=CPUWeight=10000); behind=(--property=CPUAffinity="$rest") ;;
+        share-core) front=(--property=CPUWeight=10000); behind=(--property=CPUAffinity="$rest1") ;;
         kde) front=(--property=CPUWeight=10000) ;;
         uresourced) front=(--property=CPUWeight=300 --property=IOWeight=300) ;;
         system76*)
@@ -102,7 +110,7 @@ one() {
     begun=$(date +%s%N)
     start wt-build --working-directory="$PWD" --setenv=PATH="$PATH" "${behind[@]}" "${work[@]}"
     build=$(pid wt-build)
-    start wt-window --property=StandardOutput="file:$lab/frames" "${front[@]}" "$whittle" bench frames "$build"
+    start wt-window --property=StandardOutput="file:$lab/frames" "${front[@]}" "$whittle" bench frames "${alone[@]}" "$build"
     pid wt-window >"$lab/focused.new"; mv "$lab/focused.new" "$lab/focused"
     if [ -n "${SHOW:-}" ]; then sleep 3.5; show; systemctl --user stop wt-build; fi
     while [ -d "/proc/$build" ]; do sleep 0.05; done

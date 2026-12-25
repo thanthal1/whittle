@@ -301,7 +301,7 @@ pub fn frames(running: impl Fn() -> bool) -> Vec<(f64, f64)> {
 /// Sorting, text and lookups, as laying out a page takes. A loop of plain arithmetic would
 /// not do: slow cores can be as quick at that as fast ones, and at other things half as
 /// quick. Takes under half of a frame on a fast core of a 2022 laptop.
-fn draw() -> usize {
+pub fn draw() -> usize {
     let mut random = Random(6);
     let mut items: Vec<(u64, String)> = (0..12_000)
         .map(|n| {

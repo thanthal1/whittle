@@ -4,7 +4,7 @@
 use crate::catalog::normalize;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -22,6 +22,8 @@ pub struct Sample {
     pub stalls: Stalls,
     pub mem_available_kb: u64,
     pub swap_used_kb: u64,
+    /// Milliseconds since boot in which heat slowed each core.
+    pub heat: BTreeMap<usize, u64>,
 }
 
 /// Microseconds since boot in which some task was held up, from /proc/pressure.
@@ -66,6 +68,7 @@ impl Sample {
             stalls: Stalls { cpu: stall("cpu"), memory: stall("memory"), io: stall("io") },
             mem_available_kb: mem("MemAvailable"),
             swap_used_kb: mem("SwapTotal").saturating_sub(mem("SwapFree")),
+            heat: crate::cores::read(root).iter().map(|c| (c.id(), c.heat)).collect(),
         })
     }
 }

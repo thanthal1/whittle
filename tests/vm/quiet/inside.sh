@@ -20,12 +20,16 @@ wait_for() { # seconds, then a command
 entered() { grep -qs 'frozen 1' /sys/fs/cgroup/user.slice/cgroup.events; }
 finished() { [ -e /run/status ]; }
 begin() { rm -f /run/status; echo "$1" >/run/command.new; mv /run/command.new /run/command; }
+# The user's systemd has its name on the message bus. Without it nothing can start a program
+# that way, such as a file picker, and nothing says why.
+on_the_bus() { [ "$(busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s org.freedesktop.systemd1)" = "b true" ]; }
 normal() { # expected exit status
     check "it finished" wait_for "${2:-30}" finished
     for kind in $frozen_kinds; do check "$kind runs again" moving "$kind"; done
     check "the desktop has the screen back" [ "$(screen)" = tty1 ]
     check "exit status is $1" [ "$(cat /run/status)" = "$1" ]
     check "nothing is left in /run" [ ! -e /run/whittle-quiet ]
+    check "programs can still be started over the message bus" wait_for 5 on_the_bus
 }
 
 mkdir -p /run/count
@@ -34,7 +38,10 @@ systemd-run -q --scope --unit=docker-box sh -c "$(counter docker-box)" &
 systemd-run -q --scope --slice=machine.slice --unit=machine-box sh -c "$(counter machine-box)" &
 systemd-run -q --unit=app sh -c "$(counter app)"
 systemd-run -q --unit=thermald sh -c "$(counter thermald)"
+export XDG_RUNTIME_DIR=/run/user/0
+systemctl start user@0.service
 echo; echo "=== before"
+check "the message bus knows the user's systemd" wait_for 10 on_the_bus
 check "the desktop is up" wait_for 30 moving desktop
 for kind in $frozen_kinds thermald; do check "$kind runs" moving "$kind"; done
 

@@ -19,7 +19,7 @@ Each stage has a question that decides whether the next one is worth building.
 | 2 | Benchmarks | Can it detect a known change, such as zram on or off? | Yes for large changes. Small ones need a quiet machine |
 | 3 | Memory and disk tuning, with undo | Does it clearly help a 4 GB machine over its distribution's defaults? | `tune` suggests. A first look says yes, against swap on a disk. Applying and undoing are next |
 | 4 | Block modules for security | Is a wrongly blocked module easy to find and allow? | Built as `harden`, off unless configured. Not lived with yet |
-| 5 | Choose a `sched_ext` scheduler | Does any beat the default on this machine? | |
+| 5 | Choose a `sched_ext` scheduler | Does any beat the default on this machine? | All do in a virtual machine, but only `scx_flash` with a share beats `focus`. Not tried on a real one |
 | 6 | Kernel built from the machine's own AutoFDO profile | Does a manual trial gain at least 3% on real work? | |
 
 If stage 3 fails its question, whittle is a hardening tool and should say so.
@@ -410,6 +410,49 @@ the first 3 s, beside 16 compressors in power-saver mode, three rounds each
   sound servers stay.
 - The request goes to systemd's private socket, as with `systemctl`. On the test laptop the
   user's systemd had dropped off the message bus, and calls to it there were never answered.
+
+### Beside other processor schedulers
+
+Kernels since 6.12 can have their scheduler replaced while they run (sched_ext).
+`tests/vm/schedulers.sh` tries those of scx-scheds 1.1.5 in a virtual machine with four fast
+cores: a window beside eight compressors, 6 to 7 seconds a run. Late frames in each run, 2026-12-25,
+on battery, desktop in use:
+
+| Scheduler | By itself | With the share | A core to itself | Both |
+|---|---|---|---|---|
+| the kernel's | 74, 67% | | | 8, 10, 20, 8, 11, 9% |
+| `scx_flash` | 43, 43% | **0, 0, 0, 0%** | 45, 40% | 9, 5% |
+| `scx_lavd` | 28, 30% | 75, 83% | 92, 93% | 98, 83% |
+| `scx_cosmos` | 53, 43% | 54, 48% | | 56, 41% |
+| `scx_rusty` | 55, 61% | 74, 64% | | |
+| `scx_bpfland` | 70, 65% | 76, 74% | | |
+
+- By itself, none does what `focus` does.
+- `focus` as it was would have ruined `scx_lavd`. Now it looks at which one is loaded, sets the
+  share alone for `scx_flash`, and nothing for the processor with any other.
+  `tests/vm/focus.sh schedulers` loads and unloads two of them beneath it.
+- `scx_flash` with the share never drew a late frame, though a typical one took 11 ms and not 6.
+  That is worth trying on a real machine. Until then whittle does not suggest it: this is one
+  kind of work, and loading a scheduler takes root and changes how everything runs.
+- The job took within a tenth of the same time everywhere.
+
+## Battery
+
+`whittle battery try` switches settings on and off in turns, waits 20 seconds after each change,
+since the battery's own reading takes about 10 to follow, and compares the pairs. Which goes first
+swaps, because the drain drifts by a third within a minute after some activity.
+
+On the test laptop (12th-generation Intel, power-saver mode, 7.8 W, desktop left alone), five
+rounds on 2026-12-25 of all it found at once: no watchdog, writing back every 15 s, deeper sleep
+for PCI links, and sleep for five PCI devices.
+
+| | As it is | With all four |
+|---|---|---|
+| Median drain | 7.79 W | 7.72 W |
+| Difference | | -2.3% (-6.0% to +1.7%) |
+
+- Not told apart from chance, and most of it is the first round. So `tune` suggests none of them.
+- The Wi-Fi's own power saving, the screen and Bluetooth are not covered.
 
 ## Cores
 

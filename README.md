@@ -28,7 +28,8 @@ sent anywhere.
 | `whittle plan` | Shows which modules could be blocked. `--list` names them, `--json` gives every reason |
 | `whittle why <module>` | Explains one module. Also takes an alias or a hardware ID |
 | `whittle cores` | Shows how fast each core proves to be, how often heat slows it, and what it does |
-| `whittle tune` | Suggests processor, memory and swap settings to try, and why. Changes nothing |
+| `whittle tune` | Suggests processor, memory, swap and disk settings to try, and why. Changes nothing |
+| `whittle battery` | Shows what drains the battery, and settings that might save power. `try` measures whether they do |
 | `whittle focus on` | Keeps the program you are using smooth while others work. See below |
 | `whittle harden on` | Refuses to load modules that were never needed, for security. Off unless configured. See below |
 | `whittle backtest` | Replays the past: what would blocking have broken, had it started after a week? |
@@ -157,6 +158,9 @@ protocol for taskbars. Where nothing works, `whittle focus on` says what it trie
   longer. Those programs then end when you log out, even if started with `nohup`, unless
   you have run `loginctl enable-linger`.
 - **Without systemd** only the disk part works.
+- **With another processor scheduler loaded** (sched_ext, as CachyOS offers), whittle holds back.
+  Beside `scx_flash` it only sets the share, and beside any other it leaves the processor
+  alone, since doing more made them worse. Disk and memory work as usual.
 
 ### At every login
 
@@ -198,6 +202,24 @@ machine with 2 GB of memory and storage as slow as cheap eMMC (`tests/vm/copy.sh
 
 Programs that write a lot at once then wait for the disk sooner. To take it back, delete
 `/etc/udev/rules.d/90-whittle-slow-disks.rules` and restart.
+
+## Find out what saves battery
+
+Lists of power settings are long, and what they save depends on the machine. This lists the ones
+that are not at their saving value, then measures them on battery, in turns with how it is now:
+
+```bash
+whittle battery
+```
+
+```bash
+sudo whittle battery try
+```
+
+That takes six minutes, in which the computer should be left alone, and puts everything back.
+Name a setting to try it by itself. On the laptop whittle is developed on, four settings
+together made 2.3% less, give or take 4, which is no more than chance would do. So it says to
+leave them. It can miss savings of a few percent.
 
 ## Refuse modules this machine never needed
 

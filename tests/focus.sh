@@ -25,8 +25,9 @@ check() { # description, then a command that must succeed
 share() { sc show --property=CPUWeight --value "$1"; }
 is() { [ "$(share "$1")" = "$2" ]; }
 within() { # seconds, then a command
-    local end=$((SECONDS + $1)); shift
-    until "$@"; do [ $SECONDS -lt $end ] || return 1; sleep 0.05; done
+    # Not SECONDS, which counts whole ones: a wait of one could end right away.
+    local end=$((${EPOCHREALTIME/[.,]/} + $1 * 1000000)); shift
+    until "$@"; do [ ${EPOCHREALTIME/[.,]/} -lt $end ] || return 1; sleep 0.05; done
 }
 places() { taskset -cp "$1" 2>/dev/null | sed 's/.*: //'; }
 placed() { [ "$(places "$1")" = "$2" ]; }

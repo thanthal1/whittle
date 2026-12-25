@@ -593,6 +593,12 @@ fn group_of(pid: u32) -> Option<PathBuf> {
     Some(Path::new("/sys/fs/cgroup").join(path))
 }
 
+/// The processes in a control group, not counting groups below it.
+fn members(group: &Path) -> Vec<u32> {
+    let list = fs::read_to_string(group.join("cgroup.procs")).unwrap_or_default();
+    list.lines().filter_map(|pid| pid.parse().ok()).collect()
+}
+
 /// Moves the threads that are placed exactly so. Any placed otherwise had a reason.
 fn move_threads(pid: u32, from: &libc::cpu_set_t, to: &libc::cpu_set_t) {
     each_thread(pid, |thread| {
@@ -666,9 +672,9 @@ struct Disk(HashMap<u32, u64>);
 
 impl Disk {
     /// Those that used the disk a lot since the last look, except these.
-    fn heavy(&mut self, except: impl Fn(u32) -> bool) -> Vec<u32> {
+    fn heavy(&mut self, all: &HashMap<u32, Process>, except: impl Fn(u32) -> bool) -> Vec<u32> {
         let mut now = HashMap::new();
-        for pid in processes().into_keys() {
+        for &pid in all.keys() {
             // Fails for other users' processes. What a child used counts for its parent once
             // it ends, so a script that starts many small programs is seen too.
             if let Ok(text) = fs::read_to_string(format!("/proc/{pid}/io")) {
@@ -800,8 +806,10 @@ fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
 
         // Looking at every process takes some work, so not while little is going on.
         let was = (others.now, itself.now);
-        let mine = if used >= 0.10 || others.now || itself.now || disk.now || front.looks >= 20 {
-            (front.look() as f64 / whole).min(used)
+        let look = used >= 0.10 || others.now || itself.now || disk.now || front.looks >= 20;
+        let all = if look { processes() } else { HashMap::new() };
+        let mine = if look {
+            (front.look(&all) as f64 / whole).min(used)
         } else {
             front.looks += 1;
             0.0
@@ -818,7 +826,7 @@ fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
                 if front.crowded {
                     front.move_out(&root, slice);
                 }
-                session.move_busy(&front, slice);
+                session.move_busy(&front, slice, &all);
             }
             changes.favour(&front.units.union(&sound.programs()).cloned().collect())?;
         }
@@ -838,7 +846,7 @@ fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
                     || sound.pids.contains(&pid)
                     || program_of(&root, pid).is_some_and(|unit| units.contains(&unit))
             };
-            changes.wait_for_disk(&uses.heavy(goes_first))?;
+            changes.wait_for_disk(&uses.heavy(&all, goes_first))?;
             // One that waits may have begun to play.
             changes.stop_waiting(uses.0.keys().copied().filter(|pid| goes_first(*pid)));
         } else if was_waiting && !disk.now {
@@ -913,28 +921,28 @@ impl Front {
         let known = |pid: &u32| !name_of(*pid).to_lowercase().starts_with("xwayland");
         let pids = window.iter().copied().filter(known).collect();
         let mut front = Front { window, pids, ..Front::default() };
-        front.look();
+        front.look(&processes());
         front.find_units(root);
         front
     }
 
     /// Finds the family again, and gives the processor time it used since the last look.
     /// What a child used counts for its parent once it ends, so nothing is lost.
-    fn look(&mut self) -> u64 {
+    fn look(&mut self, all: &HashMap<u32, Process>) -> u64 {
         self.looks = 0;
         if self.pids.is_empty() {
             return 0;
         }
-        let all = processes();
-        self.family = family(&all, &self.pids);
+        self.family = family(all, &self.pids);
         let beside: HashMap<u32, u64> = match self.units.is_empty() {
             true => HashMap::new(),
             false => {
                 let groups: BTreeSet<PathBuf> = self.pids.iter().filter_map(|pid| group_of(*pid)).collect();
-                all.iter()
-                    .filter(|(pid, _)| !self.family.contains(pid))
-                    .filter(|(pid, _)| group_of(**pid).is_some_and(|group| groups.contains(&group)))
-                    .map(|(pid, process)| (*pid, process.time))
+                groups
+                    .iter()
+                    .flat_map(|group| members(group))
+                    .filter(|pid| !self.family.contains(pid))
+                    .filter_map(|pid| Some((pid, all.get(&pid)?.time)))
                     .collect()
             }
         };
@@ -1006,9 +1014,8 @@ struct Session {
 }
 
 impl Session {
-    fn move_busy(&mut self, front: &Front, slice: &str) {
-        let all = processes();
-        let above: BTreeSet<u32> = front.pids.iter().flat_map(|pid| ancestors(&all, *pid)).collect();
+    fn move_busy(&mut self, front: &Front, slice: &str, all: &HashMap<u32, Process>) {
+        let above: BTreeSet<u32> = front.pids.iter().flat_map(|pid| ancestors(all, *pid)).collect();
         let is_session = |group: &PathBuf| {
             let name = group.file_name().and_then(|n| n.to_str()).unwrap_or("");
             name.starts_with("session-") && name.ends_with(".scope")
@@ -1018,17 +1025,14 @@ impl Session {
             self.group = Some(group);
         }
         let Some(session) = &self.group else { return };
-        let inside: HashMap<u32, u64> = all
-            .iter()
-            .filter(|(pid, _)| group_of(**pid).as_ref() == Some(session))
-            .map(|(pid, process)| (*pid, process.time))
-            .collect();
+        let inside: HashMap<u32, u64> =
+            members(session).into_iter().filter_map(|pid| Some((pid, all.get(&pid)?.time))).collect();
         let busy = |(pid, now): (&u32, &u64)| {
             self.before.get(pid).is_some_and(|before| now.saturating_sub(*before) >= BUSY_TICKS).then_some(*pid)
         };
-        let tops: BTreeSet<u32> = inside.iter().filter_map(busy).map(|pid| top_of(&all, pid, &inside, &above)).collect();
+        let tops: BTreeSet<u32> = inside.iter().filter_map(busy).map(|pid| top_of(all, pid, &inside, &above)).collect();
         for top in tops {
-            let pids = same_group(&all, top);
+            let pids = same_group(all, top);
             let shared = |pid: &u32| SHARED.contains(&name_of(*pid).as_str());
             if above.contains(&top) || self.stuck.contains(&top) || pids.iter().any(|p| front.family.contains(p) || shared(p)) {
                 continue;
@@ -1077,6 +1081,10 @@ pub fn processes() -> HashMap<u32, Process> {
         let Some((_, rest)) = stat.rsplit_once(')') else { continue };
         let words: Vec<&str> = rest.split_whitespace().collect();
         let Some(parent) = words.get(1).and_then(|p| p.parse().ok()) else { continue };
+        // The kernel's own threads.
+        if words.get(6).and_then(|flags| flags.parse::<u32>().ok()).is_some_and(|flags| flags & 0x0020_0000 != 0) {
+            continue;
+        }
         let time = words.iter().skip(11).take(4).filter_map(|t| t.parse::<u64>().ok()).sum();
         all.insert(pid, Process { parent, time });
     }

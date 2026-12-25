@@ -374,3 +374,7 @@ are protected by [data/protected.toml](data/protected.toml).
 Blocking modules makes less kernel code reachable by an attacker. It does not make a
 machine faster, because a module that isn't loaded costs nothing. Speed is the job of
 `focus` and of memory tuning, mostly on machines that are busy or run short of memory.
+
+## License
+
+[MIT](LICENSE)

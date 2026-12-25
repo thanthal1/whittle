@@ -1,0 +1,54 @@
+#!/bin/bash
+# Does `whittle focus` keep the program in use quick on a machine with a slow disk and little
+# memory? Boots two throwaway virtual machines with a whole systemd, 1 GB of memory, and
+# files and swap on storage as slow as cheap eMMC. A stand-in for the program in use turns to
+# one of its tabs three times a second, beside one that copies and reads large files, or one
+# that needs more memory than there is. With focus off and on, in turns.
+#
+# tests/vm/focus-disk.sh compares the settings themselves. This tries whittle as it is used,
+# with the permission in systemd/focus-memory-*.conf. Takes about two minutes. Needs an
+# Arch-based host with qemu and fakeroot.
+#
+# Usage: tests/vm/focus.sh [disk|memory]
+set -euo pipefail
+jobs=("$@")
+[ $# -gt 0 ] || jobs=(disk memory)
+cd "$(dirname "$0")/../.."
+lab=$PWD/target/lab/focus-vm
+rm -rf "${lab:?}"
+add=$lab/add
+mkdir -p "$add/data"
+cargo build --release --quiet
+install -Dm755 tests/vm/focus/inside.sh "$add/usr/lib/whittle-test"
+install -Dm644 tests/focus/desktop.py "$add/usr/lib/desktop.py"
+install -Dm644 tests/vm/focus-disk/job "$add/usr/lib/disk-job"
+units=$add/etc/systemd/system
+for slice in user user-; do install -Dm644 systemd/focus-memory-slice.conf "$units/$slice.slice.d/whittle.conf"; done
+install -Dm644 systemd/focus-memory-service.conf "$units/user@.service.d/whittle.conf"
+for f in a b c; do head -c 400M /dev/urandom >"$add/data/$f"; done
+head -c 100M /dev/urandom >"$add/data/program"
+tests/vm/image.sh "$lab/disk" 4G "$add"
+rm -r "$add"
+truncate -s 1500M "$lab/swap"
+mkswap -q "$lab/swap"
+
+slow=throttling.iops-total=1500,throttling.bps-total=100000000,throttling.group=one
+trap 'kill $(jobs -p) 2>/dev/null || true; rm -f "${lab:?}/disk" "${lab:?}/swap"' EXIT
+for job in "${jobs[@]}"; do
+    TMPDIR=$lab timeout 300 qemu-system-x86_64 -enable-kvm -cpu host -m 1024 -smp 2 -nographic -no-reboot -nic none \
+        -kernel "/usr/lib/modules/$(uname -r)/vmlinuz" \
+        -append "root=/dev/vda rw init=/usr/lib/systemd/systemd console=ttyS0 loglevel=4 panic=-1 zswap.enabled=0 systemd.show_status=0 systemd.mask=serial-getty@ttyS0.service systemd.mask=getty@tty1.service job=$job" \
+        -drive "id=d0,file=$lab/disk,format=raw,if=none,snapshot=on,$slow" \
+        -device virtio-blk-pci,drive=d0,queue-size=32,num-queues=1 \
+        -drive "id=d1,file=$lab/swap,format=raw,if=none,snapshot=on,$slow" \
+        -device virtio-blk-pci,drive=d1,queue-size=32,num-queues=1 \
+        </dev/null >"$lab/log-$job" 2>&1 &
+done
+wait
+failed=0
+for job in "${jobs[@]}"; do
+    echo; echo "=== beside a job that needs the $job"
+    tr -d '\r' <"$lab/log-$job" | grep -aE '^(  (ok|FAIL)|focus |      )' || true
+    grep -aq '^=== all passed' "$lab/log-$job" || { echo "Failed. See $lab/log-$job" >&2; failed=1; }
+done
+exit $failed

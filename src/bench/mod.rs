@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use workload::Workload;
@@ -66,6 +66,12 @@ pub enum Bench {
         #[arg(long)]
         alone: bool,
     },
+    /// Act like a program used now and then, with this many MiB of memory and this file
+    #[command(hide = true)]
+    Used { seconds: u64, memory: usize, file: PathBuf },
+    /// Go round in this many MiB of memory until stopped
+    #[command(hide = true)]
+    Fill { memory: usize, progress: PathBuf },
 }
 
 #[derive(Args)]
@@ -126,6 +132,15 @@ pub fn run(command: Bench, state: &Path) -> Result<()> {
             say!("{:e}", workload.run(state, memory)?);
             Ok(())
         }
+        Bench::Used { seconds, memory, file } => {
+            let mut took = workload::be_used(seconds, memory * MIB, &file)?;
+            ensure!(!took.is_empty(), "no time to do anything");
+            took.sort_by(f64::total_cmp);
+            let at = |percent| took[(took.len() - 1) * percent / 100] * 1e3;
+            say!("{:.1} {:.1} {:.1}", at(50), at(95), at(100));
+            Ok(())
+        }
+        Bench::Fill { memory, progress } => workload::fill_memory(memory * MIB, &progress),
         Bench::Frames { beside, alone } => {
             if alone {
                 // SAFETY: only asks for a mark on this process.

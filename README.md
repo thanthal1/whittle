@@ -50,7 +50,7 @@ rated the same can still differ, and `whittle cores` points out any that prove f
 
 ```bash
 whittle focus on        # until you log out
-whittle focus status    # what is held back right now
+whittle focus status    # what it is doing right now
 whittle focus off
 ```
 
@@ -59,8 +59,11 @@ The program you are using goes first:
 - It gets a hundred times the usual share of the processor, from the moment you turn to it.
 - While others are busy, nothing else runs on the other half of its core, and it stays on
   the fast cores. A program that is busy itself may use them all.
+- While the disk is busy, others that read or write a lot wait their turn.
+- If you allow it, its memory stays put when memory runs short, and others are swapped out
+  instead.
 
-Nothing is held back: others get all that it leaves. On a 12-core laptop, a window drawing 60
+For the processor, others get all that it leaves. On a 12-core laptop, a window drawing 60
 frames a second beside a job that kept every core busy (`tests/focus-speed.sh`, middle of
 three or four rounds each):
 
@@ -73,9 +76,37 @@ Beside a lighter compile there is little to gain: 3% came late without it and 2%
 the compile took 6% longer. How this was arrived at, and how other tools compare, is in
 [docs/DESIGN.md](docs/DESIGN.md#the-program-in-use-focus).
 
+The disk and memory parts are for machines with slow storage or little memory. In a virtual
+machine with 1 GB of memory and storage as slow as cheap eMMC, a stand-in for a program with
+32 tabs turned to one of them three times a second (`tests/vm/focus.sh`, middle of six rounds):
+
+| Beside | Wait for a tab: nothing | `whittle focus` | The job got done |
+|---|---|---|---|
+| a job copying and reading large files | 0.64 s, at worst 3.3 s | **0.16 s, at worst 1.5 s** | 21% less |
+| a job that needs more memory than there is | 0.01 s, at worst 2.5 s | 0.01 s, **at worst 0.4 s** | no less |
+
+- On a fast SSD there is next to nothing to gain: 3 ms at worst without it, and 2 ms with it.
+- What was swapped out before you turned to a program still has to come back. That happened
+  in one of the six rounds, which was as slow as without.
+- The disk part needs the `mq-deadline` or `bfq` scheduler, which is usual for everything but
+  NVMe. `none` and `adios` take no notice.
+
+Protecting memory needs root, once. This lets a program in use keep up to a third of it:
+
+```bash
+for unit in user.slice user-.slice; do sudo install -Dm644 systemd/focus-memory-slice.conf /etc/systemd/system/$unit.d/whittle.conf; done
+```
+
+```bash
+sudo install -Dm644 systemd/focus-memory-service.conf /etc/systemd/system/user@.service.d/whittle.conf
+```
+
+Then restart. To take it back, delete those three files.
+
 - **Everything you started from it counts as well,** such as a build in the terminal you are
   watching. Programs playing or recording sound get the same share.
-- **Undone** when it stops for any reason, even if it is killed. It needs no root.
+- **Undone** when it stops for any reason, even if it is killed. Only protecting memory needs
+  root, and only once.
 - **Only on the niri desktop so far.** It has to know which window is in use.
 - **Some desktops start every program in one group,** and then those share the bigger share
   too. The rest still works.

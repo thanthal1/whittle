@@ -1,0 +1,6 @@
+# Copies one large file and reads two others, for as long as it is left to.
+cd /data
+while :; do dd if=a of=copy bs=1M 2>/dev/null; sync copy; rm copy; done &
+while :; do cat b >/dev/null; done &
+while :; do cat c >/dev/null; done &
+wait

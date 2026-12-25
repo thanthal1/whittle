@@ -8,12 +8,13 @@ cargo build --release --quiet || exit 1
 whittle=$PWD/target/release/whittle
 lab=$(mktemp -d)
 slice=whittletest.slice
+big=$PWD/target/whittle-focus-file # Not in /tmp, which is often memory.
 failed=0
 sc() { systemctl --user "$@"; }
 cleanup() {
     sc stop "wt-*" "$slice" 2>/dev/null
     kill "$desktop" 2>/dev/null
-    rm -rf "$lab"
+    rm -rf "$lab" "$big"
 }
 trap cleanup EXIT
 
@@ -75,6 +76,11 @@ marked() { local m; m=$(marks "$1"); [ -n "$m" ] && [[ " $m " != *" 0 "* ]] && [
 if python3 -c 'import ctypes,sys; sys.exit(ctypes.CDLL(None).prctl(62, 1, 0, 0, 0))'; then can_mark=1; else can_mark=; echo "No core scheduling here, so the marks are not checked."; fi
 mark_check() { if [ $can_mark ]; then check "$@"; fi; }
 
+# Whether every process in a unit has this place in line for the disk.
+in_line() { for p in $(threads_of "$1"); do [ "$(ionice -p "$p")" = "$2" ] || return 1; done; }
+usual="none: prio 0"
+head -c 64M /dev/urandom >"$big"; sync "$big"
+
 start wt-window bash -c 'sleep 300 & wait'
 start wt-calm --property=CPUWeight=300 sleep 300
 use "$(pid wt-window)"
@@ -111,6 +117,19 @@ check "but may use every core" within 2 free wt-other.service
 sc stop wt-other
 use "$(pid wt-window)"
 
+echo "=== others use the disk a lot"
+start wt-reader python3 $PWD/tests/focus/reader.py "$big"
+start wt-polite ionice -c2 -n6 python3 $PWD/tests/focus/reader.py "$big"
+check "they wait their turn" within 5 in_line wt-reader.service idle
+check "one with a place in line of its own keeps that" in_line wt-polite.service "best-effort: prio 6"
+check "the program in use does not wait" in_line wt-window.service "$usual"
+use "$(pid wt-reader)"
+check "one you turn to stops waiting at once" within 1 in_line wt-reader.service "$usual"
+sleep 2.5
+check "and does not start again" in_line wt-reader.service "$usual"
+use "$(pid wt-window)"
+check "until you turn away" within 5 in_line wt-reader.service idle
+
 echo "=== a program that ends while in use"
 start wt-brief sleep 300; use "$(pid wt-brief)"
 within 1 is wt-brief.service 10000
@@ -127,6 +146,8 @@ sc kill --signal=KILL wt-watch
 check "the share of its own is back" within 5 is wt-calm.service 300
 mark_check "the mark is gone" within 2 unmarked wt-calm.service
 check "it may use every core" within 2 free wt-calm.service
+check "nobody waits for the disk" within 2 in_line wt-reader.service "$usual"
+sc stop wt-reader wt-polite
 check "nothing is left behind" within 5 forgotten
 
 echo "=== a shell in the terminal in use"

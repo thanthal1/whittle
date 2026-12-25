@@ -1,6 +1,6 @@
 //! Keeps the program you are using smooth while others work.
 //!
-//! Three things together, which each do little alone:
+//! For the processor, three things together, which each do little alone:
 //!
 //! - It gets a hundred times the usual share of the processor, from the moment you turn to
 //!   it. KDE's foreground booster does the same.
@@ -9,8 +9,12 @@
 //!   program rests, so it costs the others next to nothing.
 //! - Meanwhile it stays on the fast cores, unless it could use more than those.
 //!
-//! Nothing is held back. Programs playing or recording sound get the same share, or a busy
-//! program in front could make a call stutter.
+//! For the disk, others that read or write a lot wait their turn while it is busy. For the
+//! memory, what the program in use holds stays, and others are swapped out instead. That
+//! last one only works where root has once allowed it: see `systemd/focus-memory-*.conf`.
+//!
+//! Programs playing or recording sound go first too, or a busy program in front could make a
+//! call stutter.
 //!
 //! systemd sets the share, in the user's own session, and a user may mark and place their
 //! own programs, so none of this needs root. What was changed is noted before the change,
@@ -37,6 +41,11 @@ const TICK: Duration = Duration::from_millis(250);
 const LOOK: Duration = Duration::from_secs(1);
 /// The usual share is 100, and this is the most there is.
 const SHARE: &str = "10000";
+/// Others that read or write more than this between two looks wait their turn.
+const HEAVY: u64 = 1 << 20;
+/// Last in line for the disk. The kernel ignores the 5, and `ionice` always says 7, so it
+/// tells which programs were put there by this. They pass it on to what they start.
+const WAITS: libc::c_int = 3 << 13 | 5;
 
 #[derive(Subcommand)]
 pub enum Focus {
@@ -79,6 +88,12 @@ pub fn run(command: Focus, notes: Option<&Path>, history: &Path) -> Result<()> {
             }
             if changes.mark.is_some() {
                 say!("\nOthers are busy, so nothing shares a core with the program in use.");
+            }
+            if changes.disk {
+                say!("\nThe disk is busy, so others that use it a lot wait their turn.");
+            }
+            if changes.memory.is_empty() {
+                say!("\nIts memory is not protected, which needs root once. See the README.");
             }
             say!("\nWhat it did: journalctl --user -u {UNIT}");
             Ok(())
@@ -151,8 +166,20 @@ struct Changes {
     mark: Option<u64>,
     /// The processors that the program in use is kept on, if it is.
     placed: Vec<usize>,
+    /// Units whose memory is protected, with how much of it was before.
+    #[serde(default)]
+    memory: BTreeMap<String, String>,
+    /// Some programs wait their turn for the disk.
+    #[serde(default)]
+    disk: bool,
     #[serde(skip)]
     path: PathBuf,
+    /// The control group that all of these units are in.
+    #[serde(skip)]
+    slice: PathBuf,
+    /// How much memory to protect, in bytes.
+    #[serde(skip)]
+    protect: u64,
 }
 
 impl Changes {
@@ -172,7 +199,8 @@ impl Changes {
     }
 
     fn save(&self) -> Result<()> {
-        if self.shares.is_empty() && self.mark.is_none() && self.placed.is_empty() {
+        let nothing = self.shares.is_empty() && self.mark.is_none() && self.placed.is_empty();
+        if nothing && self.memory.is_empty() && !self.disk {
             let _ = fs::remove_file(&self.path);
             return Ok(());
         }
@@ -185,6 +213,11 @@ impl Changes {
     /// These units go first, and no others.
     fn favour(&mut self, wanted: &BTreeSet<String>) -> Result<()> {
         for unit in wanted {
+            if let Err(e) = self.protect(unit, &self.slice.join(unit)) {
+                eprintln!("Could not protect the memory of {}: {e:#}", readable(unit));
+            }
+        }
+        for unit in wanted {
             if self.shares.contains_key(unit) {
                 continue;
             }
@@ -195,24 +228,80 @@ impl Changes {
             self.shares.insert(unit.clone(), before);
             self.save()?;
             // It may have ended meanwhile, which is no reason to stop.
-            if let Err(e) = set_share(unit, SHARE) {
+            if let Err(e) = set(unit, "CPUWeight", SHARE) {
                 eprintln!("Could not put {} first: {e:#}", readable(unit));
                 self.shares.remove(unit);
                 self.save()?;
             }
         }
         let mut outcome = Ok(());
-        for unit in self.shares.keys().filter(|u| !wanted.contains(*u)).cloned().collect::<Vec<_>>() {
+        let mut changed: BTreeSet<String> = self.shares.keys().chain(self.memory.keys()).cloned().collect();
+        changed.retain(|unit| !wanted.contains(unit) && !self.slice.ends_with(unit));
+        for unit in changed {
             // A unit that has ended took its share with it.
-            let result = set_share(&unit, &self.shares[&unit]);
+            let share = self.shares.get(&unit).map_or(Ok(()), |share| set(&unit, "CPUWeight", share));
+            let result = share.and(self.unprotect(&unit));
             if result.is_err() && systemctl(&["is-active", "--quiet", "--", &unit]).is_ok() {
                 outcome = outcome.and(result);
                 continue;
             }
             self.shares.remove(&unit);
+            self.memory.remove(&unit);
             self.save()?;
         }
         outcome
+    }
+
+    /// Has the kernel take memory from others before it takes this unit's.
+    fn protect(&mut self, unit: &str, folder: &Path) -> Result<()> {
+        if self.protect == 0 || self.memory.contains_key(unit) {
+            return Ok(());
+        }
+        let (file, much) = (folder.join("memory.min"), self.protect.to_string());
+        let before = fs::read_to_string(&file)?.trim().replace("max", "infinity");
+        self.memory.insert(unit.to_string(), before);
+        self.save()?;
+        // At once, since what is swapped out meanwhile stays out until it is needed. Starting
+        // systemctl can take most of a second when memory is short.
+        fs::write(&file, &much)?;
+        // systemd has to know as well, or it would put its own value back some time.
+        set(unit, "MemoryMin", &much)
+    }
+
+    fn unprotect(&mut self, unit: &str) -> Result<()> {
+        if let Some(before) = self.memory.get(unit) {
+            set(unit, "MemoryMin", before)?;
+            self.memory.remove(unit);
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// These wait their turn for the disk, unless they have a place in line of their own.
+    fn wait_for_disk(&mut self, pids: &[u32]) -> Result<()> {
+        if !pids.is_empty() && !self.disk {
+            self.disk = true;
+            self.save()?;
+        }
+        pids.iter().for_each(|pid| each_thread(*pid, |thread| in_line(thread) == Some(0) && line_up(thread, WAITS)));
+        Ok(())
+    }
+
+    /// These no longer wait.
+    fn stop_waiting(&self, pids: impl IntoIterator<Item = u32>) {
+        if self.disk {
+            pids.into_iter()
+                .for_each(|pid| each_thread(pid, |thread| in_line(thread) == Some(WAITS) && line_up(thread, 0)));
+        }
+    }
+
+    fn nobody_waits(&mut self) -> Result<()> {
+        if self.disk {
+            self.stop_waiting(processes().into_keys());
+            self.disk = false;
+            self.save()?;
+        }
+        Ok(())
     }
 
     /// Marks these, so that no unmarked program runs beside them on the same core.
@@ -292,8 +381,14 @@ impl Changes {
     }
 
     fn undo(&mut self) -> Result<()> {
-        let mixed = self.mix_again(&all_cores()?);
-        self.favour(&BTreeSet::new()).and(mixed)
+        let mut outcome = self.nobody_waits();
+        outcome = outcome.and(self.mix_again(&all_cores()?));
+        outcome = outcome.and(self.favour(&BTreeSet::new()));
+        // What is left is the slice they are all in.
+        for unit in self.memory.keys().cloned().collect::<Vec<_>>() {
+            outcome = outcome.and(self.unprotect(&unit));
+        }
+        outcome
     }
 }
 
@@ -348,21 +443,119 @@ impl Cores {
 
 /// Moves the threads that are placed exactly so. Any placed otherwise had a reason.
 fn move_threads(pid: u32, from: &libc::cpu_set_t, to: &libc::cpu_set_t) {
-    // Again if there were any, since one may have started another meanwhile, which then
-    // has the same place as its parent had.
+    each_thread(pid, |thread| {
+        // SAFETY: only compares two sets.
+        placement(thread).is_some_and(|now| unsafe { libc::CPU_EQUAL(&now, from) }) && place(thread, to).is_ok()
+    });
+}
+
+/// Goes through a process's threads. `change` says whether it changed anything.
+fn each_thread(pid: u32, change: impl Fn(u32) -> bool) {
+    // Again if it did, since one may have started another meanwhile, which then has what
+    // its parent had.
     for _ in 0..5 {
-        let mut moved = false;
+        let mut changed = false;
         for thread in fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
-            let Some(thread) = thread.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
-            // SAFETY: only compares two sets.
-            if placement(thread).is_some_and(|now| unsafe { libc::CPU_EQUAL(&now, from) }) {
-                moved |= place(thread, to).is_ok();
+            if let Some(thread) = thread.file_name().to_str().and_then(|n| n.parse().ok()) {
+                changed |= change(thread);
             }
         }
-        if !moved {
+        if !changed {
             break;
         }
     }
+}
+
+const ONE_THREAD: libc::c_int = 1;
+
+/// A thread's place in line for the disk. 0 is the usual one, and None that it has gone.
+fn in_line(thread: u32) -> Option<libc::c_int> {
+    // SAFETY: takes only numbers.
+    let place = unsafe { libc::syscall(libc::SYS_ioprio_get, ONE_THREAD, thread as libc::c_int) };
+    libc::c_int::try_from(place).ok().filter(|place| *place >= 0)
+}
+
+fn line_up(thread: u32, place: libc::c_int) -> bool {
+    // SAFETY: takes only numbers.
+    unsafe { libc::syscall(libc::SYS_ioprio_set, ONE_THREAD, thread as libc::c_int, place) == 0 }
+}
+
+/// How long each disk has been working since startup, in milliseconds. The kernel's own
+/// count of time spent waiting (`/proc/pressure/io`) is no use here: it is an average over
+/// the busy cores, so work on others hides it.
+fn disk_work() -> HashMap<String, u64> {
+    work_in(&fs::read_to_string("/proc/diskstats").unwrap_or_default())
+}
+
+fn work_in(stats: &str) -> HashMap<String, u64> {
+    stats
+        .lines()
+        .filter_map(|line| {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let name = words.get(2)?;
+            // These are memory, or files on another disk.
+            if ["zram", "ram", "loop"].iter().any(|kind| name.starts_with(kind)) {
+                return None;
+            }
+            Some((name.to_string(), words.get(12)?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// How much of the time the busiest disk was working.
+fn disk_share(before: &HashMap<String, u64>, now: &HashMap<String, u64>, seconds: f64) -> f64 {
+    let most = now.iter().filter_map(|(disk, work)| Some(work.saturating_sub(*before.get(disk)?))).max();
+    most.unwrap_or(0) as f64 / 1e3 / seconds
+}
+
+/// How much each process has read and written.
+#[derive(Default)]
+struct Disk(HashMap<u32, u64>);
+
+impl Disk {
+    /// Those that used the disk a lot since the last look, out of the programs in the
+    /// slice, except in these units.
+    fn heavy(&mut self, root: &Path, except: &BTreeSet<String>) -> Vec<u32> {
+        let mut now = HashMap::new();
+        for pid in processes().into_keys() {
+            // Fails for other users' processes. What a child used counts for its parent once
+            // it ends, so a script that starts many small programs is seen too.
+            if let Ok(text) = fs::read_to_string(format!("/proc/{pid}/io")) {
+                now.insert(pid, disk_use(&text));
+            }
+        }
+        let before = std::mem::replace(&mut self.0, now);
+        let much = |(pid, used): (&u32, &u64)| {
+            before.get(pid).is_some_and(|b| used.saturating_sub(*b) >= HEAVY).then_some(*pid)
+        };
+        self.0
+            .iter()
+            .filter_map(much)
+            .filter(|pid| program_of(root, *pid).is_some_and(|unit| !except.contains(&unit)))
+            .collect()
+    }
+}
+
+fn disk_use(text: &str) -> u64 {
+    text.lines()
+        .filter_map(|l| l.strip_prefix("read_bytes: ").or(l.strip_prefix("write_bytes: ")))
+        .filter_map(|n| n.trim().parse::<u64>().ok())
+        .sum()
+}
+
+/// How much memory the kernel lets this slice protect: the least that any above it may.
+fn allowed_memory(slice: &Path) -> u64 {
+    slice
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| *dir != Path::new("/sys/fs/cgroup"))
+        .map(|dir| match fs::read_to_string(dir.join("memory.min")).as_deref().map(str::trim) {
+            Ok("max") => u64::MAX,
+            Ok(bytes) => bytes.parse().unwrap_or(0),
+            Err(_) => 0,
+        })
+        .min()
+        .unwrap_or(0)
 }
 
 /// Where a unit's control group is.
@@ -372,8 +565,8 @@ fn folder_of(unit: &str) -> Result<PathBuf> {
     Ok(PathBuf::from(format!("/sys/fs/cgroup{path}")))
 }
 
-fn set_share(unit: &str, share: &str) -> Result<()> {
-    systemctl(&["set-property", "--runtime", "--", unit, &format!("CPUWeight={share}")]).map(drop)
+fn set(unit: &str, property: &str, value: &str) -> Result<()> {
+    systemctl(&["set-property", "--runtime", "--", unit, &format!("{property}={value}")]).map(drop)
 }
 
 fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
@@ -385,17 +578,27 @@ fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
 
     // Something left by one that could not clean up is put back first.
     changes.undo()?;
+    // Leaves some for the rest of the session, such as the desktop itself.
+    changes.protect = allowed_memory(&root) / 5 * 4;
+    // Everything above the program has to be protected as well for it to count.
+    changes.protect(slice, &root)?;
+    changes.slice = root.clone();
+    if let Some(me) = program_of(&root, std::process::id()) {
+        // Or this would be swapped out when it is needed. Ends with the service.
+        let _ = fs::write(root.join(me).join("memory.min"), changes.protect.to_string());
+    }
 
     let mut events = subscribe(&socket)?;
     let mut sound = Sound { root: root.clone(), programs: BTreeSet::new(), asked: None };
-    let (mut others, mut itself) = (Busy::default(), Busy::default());
+    let (mut others, mut itself, mut disk) = (Busy::default(), Busy::default(), Busy::default());
+    let (mut uses, mut worked) = (Disk::default(), disk_work());
     let mut apart = true; // Until the kernel says it cannot.
     let mut front = Front::new(&root, in_use(&socket)?);
     let (mut looked, mut before) = (Instant::now(), total_time()?);
     changes.favour(&front.units)?;
     println!("Watching {}", root.display());
     loop {
-        let tick = if others.now || itself.now { LOOK } else { TICK };
+        let tick = if others.now || itself.now || disk.now { LOOK } else { TICK };
         if changed(&mut events, tick.saturating_sub(looked.elapsed()))? {
             let now = in_use(&socket)?;
             // Most changes are only to a title. No window at all means a menu or an empty
@@ -403,15 +606,20 @@ fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
             if now.is_some() && now != front.window {
                 front = Front::new(&root, now);
                 itself = Busy::default();
+                if front.units.is_empty() {
+                    // It could be any of them.
+                    changes.nobody_waits()?;
+                }
+                changes.stop_waiting(front.family.iter().copied());
                 changes.favour(&front.units)?;
                 changes.mix_again(&cores.all)?;
                 if others.now {
                     separate(&mut changes, &front, &cores, true, &mut apart)?;
                 }
-                (looked, before) = (Instant::now(), total_time()?);
+                (looked, before, worked) = (Instant::now(), total_time()?, disk_work());
             }
         }
-        let tick = if others.now || itself.now { LOOK } else { TICK };
+        let tick = if others.now || itself.now || disk.now { LOOK } else { TICK };
         if looked.elapsed() < tick {
             continue;
         }
@@ -419,10 +627,13 @@ fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
         let whole = seconds * ticks * cores.count as f64;
         let used = now.saturating_sub(before) as f64 / whole;
         (looked, before) = (Instant::now(), now);
+        let earlier = std::mem::replace(&mut worked, disk_work());
+        let was_waiting = disk.now;
+        disk.step(disk_share(&earlier, &worked, seconds));
 
         // Looking at every process takes some work, so not while little is going on.
         let was = (others.now, itself.now);
-        let mine = if used >= 0.10 || others.now || itself.now || front.looks >= 20 {
+        let mine = if used >= 0.10 || others.now || itself.now || disk.now || front.looks >= 20 {
             (front.look() as f64 / whole).min(used)
         } else {
             front.looks += 1;
@@ -433,7 +644,7 @@ fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
         if others.now != was.0 {
             println!("{}", if others.now { "Others are busy: nothing shares a core with it" } else { "Others are calm" });
         }
-        if front.pid.is_some() && (others.now || itself.now) {
+        if front.pid.is_some() && (others.now || itself.now || disk.now) {
             // It may have started programs since, and others may have begun to play.
             front.find_units(&root);
             changes.favour(&front.units.union(sound.programs()).cloned().collect())?;
@@ -443,6 +654,20 @@ fn watch(slice: &str, mut changes: Changes, history: &Path) -> Result<()> {
         } else if was.0 {
             changes.mix_again(&cores.all)?;
             changes.favour(&front.units)?;
+        }
+        if disk.now && !front.units.is_empty() {
+            if !was_waiting {
+                println!("The disk is busy: others that use it a lot wait their turn");
+            }
+            let first = front.units.union(sound.programs()).cloned().collect::<BTreeSet<_>>();
+            changes.wait_for_disk(&uses.heavy(&root, &first))?;
+            // One that waits may have begun to play.
+            let goes_first = |pid: &u32| program_of(&root, *pid).is_some_and(|unit| first.contains(&unit));
+            changes.stop_waiting(uses.0.keys().copied().filter(goes_first));
+        } else if was_waiting && !disk.now {
+            println!("The disk is calm");
+            changes.nobody_waits()?;
+            uses = Disk::default();
         }
     }
 }
@@ -726,6 +951,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sound_processes(&all), BTreeSet::from([70, 90]));
+    }
+
+    #[test]
+    fn counts_what_reached_the_disk() {
+        let text = "rchar: 900\nwchar: 800\nsyscr: 7\nread_bytes: 4096\nwrite_bytes: 100\ncancelled_write_bytes: 50\n";
+        assert_eq!(disk_use(text), 4196);
+    }
+
+    #[test]
+    fn sees_how_busy_the_busiest_disk_is() {
+        let stats = |sda, zram| {
+            work_in(&format!(
+                " 8 0 sda 1 2 3 4 5 6 7 8 0 {sda} 11 0 0 0 0 0 0\n 8 16 sdb 1 2 3 4 5 6 7 8 0 50 11\n 252 0 zram0 1 2 3 4 5 6 7 8 0 {zram} 11"
+            ))
+        };
+        assert_eq!(disk_share(&stats(100, 0), &stats(600, 990), 1.0), 0.5);
+        assert_eq!(disk_share(&HashMap::new(), &stats(600, 0), 1.0), 0.0, "one just plugged in");
+    }
+
+    #[test]
+    fn notes_of_an_older_version_can_be_undone() {
+        let old: Changes = serde_json::from_str(r#"{"shares":{"a.scope":""},"mark":null,"placed":[]}"#).unwrap();
+        assert!(old.memory.is_empty() && !old.disk);
     }
 
     #[test]

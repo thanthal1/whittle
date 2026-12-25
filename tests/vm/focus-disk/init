@@ -1,0 +1,95 @@
+#!/bin/sh
+# The first program in the virtual machines of tests/vm/focus-disk.sh. /settings says what
+# to run.
+export PATH=/bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null
+mount -t cgroup2 -o nsdelegate,memory_recursiveprot cg /sys/fs/cgroup
+for m in /modules/*.ko; do insmod $m; done
+. /settings
+job=$(cat /proc/cmdline); job=${job##*job=}
+# Some kernels end a program rather than let it thrash, and that is not the question here.
+echo 0 >/sys/kernel/mm/lru_gen/min_ttl_ms
+mount /dev/vda /data
+if [ $job = zram ]; then
+    echo 1G >/sys/block/zram0/disksize; mkswap /dev/zram0 >/dev/null; swapon /dev/zram0
+    echo 0 >/proc/sys/vm/page-cluster
+else
+    mkswap /dev/vdb >/dev/null; swapon /dev/vdb
+fi
+
+g=/sys/fs/cgroup
+echo "+cpu +io +memory" >$g/cgroup.subtree_control
+mkdir $g/user; echo "+cpu +io +memory" >$g/user/cgroup.subtree_control
+front=$g/user/front back=$g/user/back
+disks="$(cat /sys/block/vda/dev) $(cat /sys/block/vdb/dev)"
+scheduler() { for d in vda vdb; do echo $1 >/sys/block/$d/queue/scheduler; done; }
+
+one() {
+    class= helper=
+    mkdir $front $back
+    case $1 in
+        none* | adios* | kyber* | bfq*) scheduler ${1%%-*} ;;
+        *) scheduler mq-deadline ;;
+    esac
+    case $1 in *idle*) class="ionice -c3" ;; esac
+    case $1 in *share*)
+        for d in $disks; do
+            case $1 in *auto*) echo "$d enable=1" >$g/io.cost.qos; continue ;; esac
+            # What the storage really does, as `throttling` in focus-disk.sh sets it.
+            echo "$d ctrl=user model=linear rbps=100000000 rseqiops=1500 rrandiops=1500 wbps=100000000 wseqiops=1500 wrandiops=1500" >$g/io.cost.model
+            echo "$d enable=1 ctrl=user rpct=95 rlat=20000 wpct=95 wlat=40000 min=50 max=150" >$g/io.cost.qos
+        done
+        echo 10000 >$front/io.weight ;;
+    esac
+    case $1 in bfq) echo 1000 >$front/io.bfq.weight; echo 10 >$back/io.bfq.weight ;; esac
+    case $1 in low*) echo 500M >$g/user/memory.low; echo 500M >$front/memory.low ;; esac
+    case $1 in min*) echo 500M >$g/user/memory.min; echo 500M >$front/memory.min ;; esac
+    case $1 in high) echo 500M >$back/memory.high ;; esac
+    echo 0 >/tmp/visited
+    case $job in
+        disk) $class setsid sh -c "echo 0 >$back/cgroup.procs; exec sh /job" & ;;
+        *) $class setsid sh -c "echo 0 >$back/cgroup.procs; exec whittle bench fill 700 /tmp/visited" & ;;
+    esac
+    case $1 in *reclaim)
+        # What a helper without root could do: when memory is short, take from the job.
+        while :; do
+            free=0
+            while read -r name kb _; do [ $name = MemAvailable: ] && free=$kb; done </proc/meminfo
+            if [ $free -lt 200000 ]; then echo 64M 2>/dev/null >$back/memory.reclaim; fi
+            sleep 0.2
+        done 2>/dev/null & helper=$! ;;
+    esac
+    sleep 2
+    out=$(sh -c "echo 0 >$front/cgroup.procs; exec whittle bench used $seconds 352 /data/program")
+    if [ $job = disk ]; then
+        bytes=0
+        for word in $(cat $back/io.stat); do
+            case $word in rbytes=* | wbytes=*) bytes=$((bytes + ${word#*=})) ;; esac
+        done
+        did=$((bytes / 1048576))
+    else
+        did=$(cat /tmp/visited)
+    fi
+    echo "result $job $1 $out $did"
+    [ -z "$helper" ] || kill $helper
+    echo 1 >$back/cgroup.kill
+    wait 2>/dev/null
+    for d in $disks; do echo "$d enable=0" >$g/io.cost.qos; done
+    echo 0 >$g/user/memory.low; echo 0 >$g/user/memory.min
+    rm -f /data/copy; sync
+    echo 3 >/proc/sys/vm/drop_caches
+    until rmdir $front $back 2>/dev/null; do sleep 0.2; [ -d $front ] || [ -d $back ] || break; done
+}
+
+[ $job = disk ] && setups=$disk_setups || setups=$memory_setups
+round=0
+while [ $round -lt $rounds ]; do
+    # Every other round backwards, so that none always comes first.
+    order=$setups
+    if [ $((round % 2)) = 1 ]; then order=; for s in $setups; do order="$s $order"; done; fi
+    for s in $order; do one $s; done
+    round=$((round + 1))
+done
+echo "=== end"
+echo o >/proc/sysrq-trigger
+sleep 60

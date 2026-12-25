@@ -268,8 +268,65 @@ As a finished program, which has to notice the job first:
   them are found again when it ends.
 - It takes about 0.3% of one core.
 
+### The disk and memory
+
+Measured on 2026-12-25 in virtual machines with 1 GB of memory, two processors, and files and
+swap on one disk held to 100 MB and 1500 requests a second. A stand-in with 44 tabs turns to
+one three times a second, which takes 8 MiB of its memory and eight reads
+(`tests/vm/focus-disk.sh`, middle of two rounds). Each cell has the typical and the worst wait
+in milliseconds.
+
+| Beside a job that copies and reads large files | Wait | The job did |
+|---|---|---|
+| nothing | 8033, 8033 | 1106 MiB |
+| **the job marked idle for the disk** | **1132, 1922** | 901 MiB |
+| 100 times the share, by the BFQ scheduler | 915, 1442 | 864 MiB |
+| 100 times the share, by iocost, told how fast the disk is | 2, 3118 | 732 MiB |
+| the same, and the job marked idle | 102, 377 | 746 MiB |
+| 100 times the share, by iocost, left to guess | 7 in one round, 8181 in the other | 922 MiB |
+| marked idle, with the scheduler `none` or `adios` | 6935 to 8095 | 976 to 1082 MiB |
+
+| Beside a job that needs more memory than there is | Swap on zram | Swap on the disk |
+|---|---|---|
+| nothing | 66 to 72, 103 to 123 | 1271, 1272 to 1871 |
+| the job gives up its own memory first (`memory.reclaim`) | 62, 123 | 111, 613 |
+| the job held to half of the memory (`MemoryHigh`) | 26, 111 | 12, 509, but the job all but stops |
+| softly protected (`MemoryLow`) | 80, 175 | 1271, 1271 |
+| **strictly protected (`MemoryMin`)** | **11, 17** | **11, 14** |
+
+- Marking others idle needs no root and no knowledge of the disk, so `focus` does that.
+  Shares by iocost do better, but only when told how fast the disk is.
+- `MemoryLow`, which other tools set, did nothing here. Why was not looked into.
+- `MemoryMin` only counts if everything above the program has it too, and that takes root.
+  The files in `systemd/` allow 40% for the whole session, of which the program in use may
+  claim four fifths. The rest covers the desktop. What nobody claims goes to the session as
+  a whole, so the system's own services have to fit in the other 60%.
+
+`focus` itself, on a whole systemd (`tests/vm/focus.sh`, 32 tabs, six rounds each):
+
+| | Typical | 95% | Worst | The job did |
+|---|---|---|---|---|
+| Beside a disk job, off | 640 | 1763 | 3258 | 1283 MiB |
+| Beside a disk job, on | 158 | 1064 | 1520 | 1016 MiB |
+| Beside a memory job, off | 11 | over 2700 in three rounds, under 15 in three | 2541 | 178 GiB visited |
+| Beside a memory job, on | 11 | 2725 in one round, under 25 in five | 365 | 214 GiB visited |
+
+- That one round is explained: 164 MiB of the program were swapped out before it was
+  protected, 2.2 seconds after turning to it. An earlier version, which went through
+  systemctl first, had a whole run of three that was no better than with it off, probably
+  for the same reason.
+  So the limit is now written straight to the kernel, and systemd is told after.
+- How busy a disk is comes from `/proc/diskstats`. The kernel's count of time spent waiting
+  is an average over the busy cores. It gave 7% for a program that did nothing but wait.
+- The idle mark carries a number that `ionice` never uses, which is how they are found again.
+  A program with a place in line of its own keeps it.
+
 Known limits:
 
+- Data that programs write is mostly sent to the disk later, by the kernel, and that does not
+  wait its turn.
+- Thrashing guards, as in CachyOS, may end a program before any of this matters. They were
+  off for these tests.
 - Beside a compile that leaves room, it costs the compile 6% for almost nothing.
 - Programs in one unit count as one for the share. Some desktops start everything in one.
 - Two windows side by side: only the one with the focus counts as in use.

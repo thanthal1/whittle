@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -296,6 +297,52 @@ pub fn frames(running: impl Fn() -> bool) -> Vec<(f64, f64)> {
         took.push(((due - begun).as_secs_f64(), due.elapsed().as_secs_f64()));
     }
     took
+}
+
+/// Act like a program with many tabs: three times a second, turn to any of them, going
+/// through its 8 MiB of memory and a few parts of a file. Gives how long each took.
+pub fn be_used(seconds: u64, memory: usize, file: &Path) -> Result<Vec<f64>> {
+    let mut random = Random(7);
+    let mut held = noisy_memory(memory, &mut random);
+    let tabs = (memory / (8 * MIB)).max(1);
+    let file = File::open(file).with_context(|| format!("opening {}", file.display()))?;
+    let parts = (file.metadata()?.len() / PAGE as u64).max(1) as usize;
+    let (begun, mut took, mut buf) = (Instant::now(), Vec::new(), vec![0u8; PAGE]);
+    while begun.elapsed() < Duration::from_secs(seconds) {
+        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        let tab = held.chunks_mut(8 * MIB).nth(random.below(tabs)).expect("one of them");
+        tab.iter_mut().step_by(PAGE).for_each(|byte| *byte ^= 1);
+        for _ in 0..8 {
+            file.read_at(&mut buf, (random.below(parts) * PAGE) as u64)?;
+        }
+        took.push(start.elapsed().as_secs_f64());
+    }
+    Ok(took)
+}
+
+/// Go round and round in this much memory, and note in `progress` how many MiB were visited.
+pub fn fill_memory(memory: usize, progress: &Path) -> Result<()> {
+    let mut held = noisy_memory(memory, &mut Random(8));
+    let mut visited = 0;
+    loop {
+        for part in held.chunks_mut(16 * MIB) {
+            part.iter_mut().step_by(PAGE).for_each(|byte| *byte ^= 1);
+            visited += part.len() / MIB;
+            fs::write(progress, visited.to_string())?;
+        }
+    }
+}
+
+/// Half of every page is noise and half zeros, which compresses about as well as ordinary
+/// programs' memory.
+fn noisy_memory(size: usize, random: &mut Random) -> Vec<u8> {
+    let mut memory = vec![0u8; size];
+    for page in memory.chunks_mut(PAGE) {
+        let half = page.len() / 2;
+        random.fill(&mut page[..half]);
+    }
+    memory
 }
 
 /// Sorting, text and lookups, as laying out a page takes. A loop of plain arithmetic would

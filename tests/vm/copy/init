@@ -5,7 +5,8 @@ mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>
 . /settings
 backwards=$(cat /proc/cmdline); backwards=${backwards##*backwards=}
 mkdir /stick; mount /dev/vda /data; mount /dev/vdb /stick
-now() { read -r t _ </proc/uptime; t=${t%.*}${t#*.}; }
+# Hundredths of a second. Without the zeros in front, which would make it octal.
+now() { read -r t _ </proc/uptime; t=${t%.*}${t#*.}; t=${t#0}; t=${t#0}; }
 all() { echo $2 >/sys/block/vda/bdi/strict_limit; echo $1 >/sys/block/vda/bdi/max_bytes; }
 stick() { echo $2 >/sys/block/vdb/bdi/strict_limit; echo $1 >/sys/block/vdb/bdi/max_bytes; }
 usual=$(cat /sys/block/vda/bdi/max_ratio)

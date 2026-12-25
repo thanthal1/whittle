@@ -1,0 +1,39 @@
+#!/bin/sh
+# The first program in the virtual machine of tests/vm/schedulers.sh. /settings says what to try.
+export PATH=/bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null
+mount -t debugfs debug /sys/kernel/debug; mount -t tracefs trace /sys/kernel/tracing 2>/dev/null
+mount -t tmpfs tmp /tmp; mount -t cgroup2 cg /sys/fs/cgroup; mount -t bpf bpf /sys/fs/bpf
+. /settings
+echo +cpu >/sys/fs/cgroup/cgroup.subtree_control
+mkdir /sys/fs/cgroup/window /sys/fs/cgroup/job
+# Hundredths of a second. Without the zeros in front, which would make it octal.
+now() { read -r t _ </proc/uptime; t=${t%.*}${t#*.}; t=${t#0}; t=${t#0}; }
+one() {
+    local scheduler=${1%+*} alone= weight=100 pid= name=none state
+    case $1 in *focus) alone=--alone; weight=10000 ;; *+alone) alone=--alone ;; *+share) weight=10000 ;; esac
+    case $scheduler in off | focus) ;; *) $scheduler >/tmp/said 2>&1 & pid=$! ;; esac
+    # Some take ten seconds until the kernel has checked them.
+    for i in $(seq 300); do
+        read -r state </sys/kernel/sched_ext/state
+        [ -n "$pid" ] && [ $state != enabled ] && [ -d /proc/$pid ] || break
+        sleep 0.1
+    done
+    sleep 0.5
+    [ -z "$pid" ] || { read -r name </sys/kernel/sched_ext/root/ops; } 2>/dev/null
+    echo $weight >/sys/fs/cgroup/window/cpu.weight
+    now; a=$t
+    sh -c 'echo $$ >/sys/fs/cgroup/job/cgroup.procs; seq '$amount' | xargs -P$(nproc) -I{} zstd -q -9 -f /data/file -o /dev/null' & job=$!
+    sh -c 'echo $$ >/sys/fs/cgroup/window/cgroup.procs; exec whittle bench frames '"$alone $job" >/tmp/frames & window=$!
+    wait $job; now; took=$((t - a)); wait $window
+    # Still the same one? The kernel throws a scheduler out if it lets something wait too long.
+    read -r after </sys/kernel/sched_ext/state
+    echo "result $1 $(cat /tmp/frames) $took $state/$after/$name"
+    [ -z "$pid" ] || { kill -INT $pid; wait $pid; }
+    [ "$state$after" = enabledenabled ] || [ -z "$pid" ] || { echo "said by $1:"; cat /tmp/said; }
+    sleep 0.5
+}
+for s in $setups; do one $s; done
+echo "=== end"
+echo o >/proc/sysrq-trigger
+sleep 60

@@ -54,17 +54,22 @@ When a program you aren't using takes a quarter of the processor or more for two
 whittle holds it back: it gets what the others leave, and stays off one or two of the
 fastest cores. Switch to it and it is let go at once.
 
-On a 12-core laptop in power-saver mode, a window drawing 60 frames a second beside a job
-that kept every core busy (`tests/focus-speed.sh`, middle of three rounds each):
+On a 12-core laptop, a window drawing 60 frames a second beside a job that kept every core
+busy (`tests/focus-speed.sh`, middle of three or four rounds each):
 
-| | Off | On |
-|---|---|---|
-| Frames that came too late | 92% | 13%, mostly before it reacts |
-| Typical frame | 26 ms | 9 ms |
-| Time the job took | 10.7 s | 12.2 s |
+| | Late frames, off | On | The job took |
+|---|---|---|---|
+| Power-saver mode | 92% | 21%, or 9% once it has reacted | 12% longer |
+| Performance mode | 75% | 12%, or 0% once it has reacted | 22% longer |
 
 Beside a lighter compile there was nothing to gain: 3% came late either way, and the
 compile took 5% longer.
+
+**Other tools can be the better choice.** KDE's foreground booster and System76 Scheduler
+only give the program in use a bigger share. In performance mode that alone was enough: 0%
+came late from the first moment, and the job lost next to nothing. In power-saver mode it
+did nothing, with over 90% still late. See
+[docs/DESIGN.md](docs/DESIGN.md#compared-with-other-tools).
 
 - **Left alone:** the program in use and everything it started, such as a build in the
   terminal you are watching, and anything playing or recording sound.

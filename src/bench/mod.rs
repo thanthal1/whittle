@@ -122,12 +122,18 @@ pub fn run(command: Bench, state: &Path) -> Result<()> {
             Ok(())
         }
         Bench::Frames { beside } => {
-            let mut took = workload::frames(|| Path::new("/proc").join(beside.to_string()).exists());
-            ensure!(!took.is_empty(), "process {beside} is not running");
+            let frames = workload::frames(|| Path::new("/proc").join(beside.to_string()).exists());
+            ensure!(!frames.is_empty(), "process {beside} is not running");
+            let mut took: Vec<f64> = frames.iter().map(|(_, took)| *took).collect();
             took.sort_by(f64::total_cmp);
-            let late = took.iter().filter(|t| **t > workload::FRAME.as_secs_f64()).count();
             let at = |percent| took[(took.len() - 1) * percent / 100] * 1e3;
-            say!("{:.1} {:.1} {:.1}", at(50), at(95), late as f64 * 100.0 / took.len() as f64);
+            // Something that watches first needs a moment to act, so count without that too.
+            let late = |after: f64| {
+                let counted: Vec<_> = frames.iter().filter(|(due, _)| *due >= after).collect();
+                let late = counted.iter().filter(|(_, took)| *took > workload::FRAME.as_secs_f64()).count();
+                late as f64 * 100.0 / counted.len().max(1) as f64
+            };
+            say!("{:.1} {:.1} {:.1} {:.1}", at(50), at(95), late(0.0), late(3.0));
             Ok(())
         }
         Bench::Check { options } => {

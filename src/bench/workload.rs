@@ -284,14 +284,16 @@ fn work_when_busy() -> Result<f64> {
 
 pub const FRAME: Duration = Duration::from_micros(16_667);
 
-/// Times each frame from when it was due to when it was done.
-pub fn frames(running: impl Fn() -> bool) -> Vec<f64> {
-    let (mut due, mut took) = (Instant::now(), Vec::new());
+/// Times each frame from when it was due to when it was done. Gives when it was due, in
+/// seconds since the first, and how long it took.
+pub fn frames(running: impl Fn() -> bool) -> Vec<(f64, f64)> {
+    let (begun, mut took) = (Instant::now(), Vec::new());
+    let mut due = begun;
     while running() {
         due = (due + FRAME).max(Instant::now());
         std::thread::sleep(due - Instant::now());
         std::hint::black_box(draw());
-        took.push(due.elapsed().as_secs_f64());
+        took.push(((due - begun).as_secs_f64(), due.elapsed().as_secs_f64()));
     }
     took
 }

@@ -204,6 +204,44 @@ Known limits:
 
 `tests/focus.sh` checks it with real units and a stand-in for the desktop.
 
+### Compared with other tools
+
+The idea is not new. Three tools already favour the program in use, and System76 Scheduler
+has an add-on for niri. All three change shares or priorities, and none keeps cores free.
+
+Measured on 2026-12-25 on the same laptop, beside 16 compressors. Each cell has the late
+frames and the time the job took, as the middle of three or four rounds in rotating order:
+
+| Setup | Power-saver, desktop in use | Performance, desktop in use | Quiet, at a steady speed |
+|---|---|---|---|
+| The kernel alone | 92%, 10.6 s | 75%, 7.8 s | 82%, 6.5 s |
+| KDE's foreground booster: 100 times the share | 95%, 10.8 s | **0%, 8.0 s** | **0%, 6.4 s** |
+| uresourced's AppBoost: 3 times the share | 95%, 11.1 s | not measured | 1%, 6.4 s |
+| System76 Scheduler: background at nice 6 | 95%, 10.8 s | 0.4%, 7.7 s | 2%, 6.5 s |
+| The same, and two fast cores free | **2%, 12.5 s** | 0%, 10.3 s | 0%, 7.4 s |
+| `whittle focus` | 21%, 11.9 s | 12%, 9.5 s | 18%, 6.9 s |
+| `whittle focus`, not counting the first 3 s | 9% | 0% | 0% |
+
+- **A share is enough when a frame fits in what is left of a core.** The other thread of the
+  core stays busy, so each frame takes about twice as long as with the core to itself: 8 or
+  11 ms instead of 4 or 5, still within the 16.7 allowed. In power-saver mode it was 23
+  instead of 9, which no share can mend.
+- So keeping cores free is for a slow processor, a program that needs most of each frame, or
+  a screen faster than 60 Hz. Elsewhere it only costs the job 7 to 32%. (The faster screen is worked out, not measured.)
+- **The others act at once.** They favour the program in use before anything goes wrong,
+  while `focus` waits until it sees a busy one, which took 2.3 seconds every time.
+- On a desktop in use, a round now and then is bad (up to 19% late) with any setup that keeps
+  cores free. Marking the background work idle is not why: at a merely lower priority it
+  happened as well.
+- Beside a compile no setup differed from the kernel alone.
+
+What this does not show: only the settings of the other tools were applied, and from the
+first moment (`tests/focus-speed.sh` says how). System76 Scheduler also tunes the kernel's
+scheduler, but through files that current kernels no longer have.
+
+`tests/own-session.sh` runs a test in a session of its own, which is what lets this one work
+under `whittle quiet`.
+
 ## Stage 4: blocking
 
 For each module to block, write a modprobe rule:

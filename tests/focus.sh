@@ -2,6 +2,7 @@
 # Checks `whittle focus` with real systemd units, a stand-in for the desktop, and programs
 # of its own in a slice of their own, so nothing of yours is touched. Keeps a third of the
 # processor busy for about half a minute. Needs a systemd user session and python.
+# A `whittle focus` of yours is stopped meanwhile.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 cargo build --release --quiet || exit 1
@@ -15,8 +16,13 @@ cleanup() {
     sc stop "wt-*" "$slice" 2>/dev/null
     kill "$desktop" 2>/dev/null
     rm -rf "$lab" "$big"
+    [ -z "$paused" ] || sc start whittle-focus
 }
+# Your own would take the programs here for background work, and mark them as well.
+paused=
+if sc is-active --quiet whittle-focus; then paused=1; fi
 trap cleanup EXIT
+[ -z "$paused" ] || sc stop whittle-focus
 
 check() { # description, then a command that must succeed
     local what=$1; shift

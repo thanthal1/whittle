@@ -23,8 +23,8 @@ use() { echo "$1" >/run/lab/focused.new; mv /run/lab/focused.new /run/lab/focuse
 
 mkdir /run/lab; use 0
 python3 /usr/lib/desktop.py /run/lab & until [ -S $NIRI_SOCKET ]; do sleep 0.1; done
-if [ $job = idle ] || [ $job = guards ]; then
-    . /usr/lib/idle.sh
+if [ $job = idle ] || [ $job = guards ] || [ $job = schedulers ]; then
+    if [ $job = schedulers ]; then . /usr/lib/schedulers.sh; else . /usr/lib/idle.sh; fi
     [ $failed != 0 ] || echo "=== all passed"
     echo o >/proc/sysrq-trigger; sleep 60
 fi

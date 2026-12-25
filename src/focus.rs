@@ -16,6 +16,10 @@
 //! Programs playing or recording sound go first too, or a busy program in front could make a
 //! call stutter.
 //!
+//! Another processor scheduler may be loaded into the kernel (sched_ext). Those have ideas of
+//! their own, and the three things above made most of them worse, so then less is done:
+//! see `Scheduler`.
+//!
 //! systemd sets the share, in the user's own session, and a user may mark and place their
 //! own programs, so none of this needs root. What was changed is noted before the change,
 //! and undone whenever watching ends, for any reason.
@@ -43,6 +47,8 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 const UNIT: &str = "whittle-focus";
+/// Where the kernel tells of schedulers that were loaded into it.
+const SCHEDULERS: &str = "/sys/kernel/sched_ext";
 /// How often to see how busy the processor is, which is one small file.
 const TICK: Duration = Duration::from_millis(250);
 /// How often to go through every process, once others are known to be busy.
@@ -128,7 +134,43 @@ pub fn run(command: Focus, notes: Option<&Path>, history: &Path, put_away_after:
     }
 }
 
+/// What decides who runs, and so what helps. Measured with tests/vm/schedulers.sh.
+#[derive(Debug, Clone, Default, PartialEq)]
+enum Scheduler {
+    #[default]
+    Kernel,
+    /// scx_flash. With the share alone nothing was late. A core to itself made it worse.
+    TakesShares(String),
+    /// With scx_lavd both made far more frames late. With bpfland, cosmos and rusty the share
+    /// did nothing. Others were not tried.
+    Other(String),
+}
+
+impl Scheduler {
+    fn read(folder: &Path) -> Scheduler {
+        let read = |file: &str| fs::read_to_string(folder.join(file)).unwrap_or_default().trim().to_string();
+        if read("state") != "enabled" {
+            return Scheduler::Kernel;
+        }
+        // Such as flash_1.1.5_x86_64_unknown_linux_gnu.
+        let name = read("root/ops").split('_').next().unwrap_or_default().to_string();
+        match name.as_str() {
+            "flash" => Scheduler::TakesShares(name),
+            _ => Scheduler::Other(name),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Scheduler::Kernel => "The kernel's own processor scheduler is in charge".into(),
+            Scheduler::TakesShares(name) => format!("The scheduler {name} is loaded, so only the share is set"),
+            Scheduler::Other(name) => format!("The scheduler {name} is loaded, so the processor is left to it"),
+        }
+    }
+}
+
 fn status(changes: &Changes, by_systemd: bool) {
+    let scheduler = Scheduler::read(Path::new(SCHEDULERS));
     match changes.using.as_slice() {
         [] => say!("On. No program is in use right now."),
         names => say!("On. In use: {}", names.join(", ")),
@@ -139,7 +181,10 @@ fn status(changes: &Changes, by_systemd: bool) {
     if changes.disk {
         say!("\nThe disk is busy, so others that use it a lot wait their turn.");
     }
-    if !changes.using.is_empty() && changes.shares.is_empty() {
+    if scheduler != Scheduler::Kernel {
+        say!("\n{}.", scheduler.describe());
+    }
+    if !changes.using.is_empty() && changes.shares.is_empty() && !matches!(scheduler, Scheduler::Other(_)) {
         say!("\nWithout systemd it only goes first for the disk.");
     } else if !changes.using.is_empty() && changes.memory.is_empty() {
         say!("\nIts memory is not protected, which needs root once. See the README.");
@@ -301,6 +346,8 @@ struct Changes {
     /// How much memory to protect, in bytes.
     #[serde(skip)]
     protect: u64,
+    #[serde(skip)]
+    scheduler: Scheduler,
 }
 
 impl Changes {
@@ -334,7 +381,7 @@ impl Changes {
             }
         }
         for unit in wanted {
-            if self.shares.contains_key(unit) {
+            if self.shares.contains_key(unit) || matches!(self.scheduler, Scheduler::Other(_)) {
                 continue;
             }
             let before = match systemctl(&["show", "--property=CPUWeight", "--value", "--", unit])?.as_str() {
@@ -763,6 +810,11 @@ fn watch(slice: &str, mut changes: Changes, history: &Path, put_away_after: Dura
         let _ = fs::write(root.join(me).join("memory.min"), changes.protect.to_string());
     }
 
+    changes.scheduler = Scheduler::read(Path::new(SCHEDULERS));
+    if changes.scheduler != Scheduler::Kernel {
+        println!("{}", changes.scheduler.describe());
+    }
+
     let left = (managed && !put_away_after.is_zero()).then(|| idle::start(root.clone(), put_away_after));
     let news = desktop.follow();
     let mut sound = Sound { root: root.clone(), pids: BTreeSet::new(), asked: None };
@@ -810,6 +862,15 @@ fn watch(slice: &str, mut changes: Changes, history: &Path, put_away_after: Dura
         let (now, seconds) = (total_time()?, looked.elapsed().as_secs_f64());
         let whole = seconds * ticks * cores.count as f64;
         let used = now.saturating_sub(before) as f64 / whole;
+        // One can come and go at any time.
+        let scheduler = Scheduler::read(Path::new(SCHEDULERS));
+        if scheduler != changes.scheduler {
+            println!("{}", scheduler.describe());
+            changes.scheduler = scheduler;
+            changes.mix_again(&cores.all)?;
+            changes.favour(&BTreeSet::new())?;
+            changes.favour(&front.units)?;
+        }
         (looked, before) = (Instant::now(), now);
         let earlier = std::mem::replace(&mut worked, disk_work());
         let was_waiting = disk.now;
@@ -828,7 +889,11 @@ fn watch(slice: &str, mut changes: Changes, history: &Path, put_away_after: Dura
         others.step(used - mine);
         itself.step(mine);
         if others.now != was.0 {
-            println!("{}", if others.now { "Others are busy: nothing shares a core with it" } else { "Others are calm" });
+            println!("{}", match (others.now, &changes.scheduler) {
+                (true, Scheduler::Kernel) => "Others are busy: nothing shares a core with it",
+                (true, _) => "Others are busy",
+                (false, _) => "Others are calm",
+            });
         }
         if !front.pids.is_empty() && (others.now || itself.now || disk.now) {
             // It may have started programs since, and others may have begun to play.
@@ -884,7 +949,7 @@ fn latest(news: &std::sync::mpsc::Receiver<Result<Window>>, wait: Duration) -> R
 /// Keeps others off the cores the program in use runs on. `few` says that it needs no more
 /// than the fast ones.
 fn separate(changes: &mut Changes, front: &Front, cores: &Cores, few: bool, apart: &mut bool) -> Result<()> {
-    if front.units.is_empty() || front.crowded {
+    if front.units.is_empty() || front.crowded || changes.scheduler != Scheduler::Kernel {
         return changes.mix_again(&cores.all);
     }
     if *apart {
@@ -1221,6 +1286,22 @@ mod tests {
         // The terminal has a unit of its own already.
         inside.remove(&20);
         assert_eq!(top_of(&all, 22, &inside, &above), 21);
+    }
+
+    #[test]
+    fn tells_schedulers_apart() {
+        let folder = std::env::temp_dir().join(format!("whittle-scheduler-{}", std::process::id()));
+        fs::create_dir_all(folder.join("root")).unwrap();
+        // A kernel without any support for others.
+        assert_eq!(Scheduler::read(&folder), Scheduler::Kernel);
+        fs::write(folder.join("state"), "enabled\n").unwrap();
+        fs::write(folder.join("root/ops"), "flash_1.1.5_x86_64_unknown_linux_gnu\n").unwrap();
+        assert_eq!(Scheduler::read(&folder), Scheduler::TakesShares("flash".into()));
+        fs::write(folder.join("root/ops"), "lavd_1.1.5_x86_64_unknown_linux_gnu\n").unwrap();
+        assert_eq!(Scheduler::read(&folder), Scheduler::Other("lavd".into()));
+        fs::write(folder.join("state"), "disabled\n").unwrap();
+        assert_eq!(Scheduler::read(&folder), Scheduler::Kernel);
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

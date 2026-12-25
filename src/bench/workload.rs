@@ -394,8 +394,28 @@ fn noisy_memory(size: usize, random: &mut Random) -> Vec<u8> {
 /// not do: slow cores can be as quick at that as fast ones, and at other things half as
 /// quick. Takes under half of a frame on a fast core of a 2022 laptop.
 pub fn draw() -> usize {
+    draw_part(ITEMS)
+}
+
+const ITEMS: usize = 12_000;
+
+/// About how long `draw` would take right now without waiting for a turn, in seconds, for next
+/// to no work. It counts how fast the core runs, and what shares it.
+pub fn frame_now() -> f64 {
+    const PART: usize = 8;
+    std::hint::black_box(draw_part(ITEMS / PART));
+    let mut took = [0.0; 3].map(|_| {
+        let start = crate::cores::own_time();
+        std::hint::black_box(draw_part(ITEMS / PART));
+        crate::cores::own_time() - start
+    });
+    took.sort_by(f64::total_cmp);
+    took[1] * PART as f64
+}
+
+fn draw_part(items: usize) -> usize {
     let mut random = Random(6);
-    let mut items: Vec<(u64, String)> = (0..12_000)
+    let mut items: Vec<(u64, String)> = (0..items)
         .map(|n| {
             let key = random.next() >> 40;
             (key, format!("item {n} at {key}"))

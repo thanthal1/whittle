@@ -142,7 +142,7 @@ pub fn measure(cores: &[Core]) -> Result<BTreeMap<usize, f64>> {
 }
 
 /// Processor time this thread has used, in seconds.
-fn own_time() -> f64 {
+pub fn own_time() -> f64 {
     let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: fills in the struct given.
     unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };

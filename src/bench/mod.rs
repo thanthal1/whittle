@@ -75,6 +75,9 @@ pub enum Bench {
     /// Act like a program that is left alone with this many MiB, until the file `wake` is there
     #[command(hide = true)]
     Idle { memory: usize, wake: PathBuf },
+    /// How slow `whittle focus` would find the core this runs on, in milliseconds a frame
+    #[command(hide = true)]
+    FrameNow,
     /// Save a small file in this folder three times a second, until the file `end` is there
     #[command(hide = true)]
     Saves { dir: PathBuf, end: PathBuf },
@@ -152,6 +155,10 @@ pub fn run(command: Bench, state: &Path) -> Result<()> {
         }
         Bench::Used { seconds, memory, file } => {
             say_spread(workload::be_used(seconds, memory * MIB, &file)?)
+        }
+        Bench::FrameNow => {
+            say!("{:.1}", workload::frame_now() * 1e3);
+            Ok(())
         }
         Bench::Saves { dir, end } => say_spread(workload::saves(&dir, &end)?),
         Bench::Idle { memory, wake } => {

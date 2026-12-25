@@ -22,6 +22,8 @@ load() {
 unload() { kill -INT $scheduler; wait $scheduler 2>/dev/null; }
 says() { whittle focus status | tee /run/lab/status | grep -q "$1" || { cat /run/lab/status; return 1; }; }
 
+# So that it does not depend on how fast this machine is.
+mkdir -p /root/.config/whittle; echo 'own_core = "always"' >/root/.config/whittle/config.toml
 start wt-job sh -c 'for i in 1 2 3 4; do while :; do :; done & done; wait'
 start wt-front sleep 1000
 whittle focus on >/dev/null || failed=1

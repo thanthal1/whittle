@@ -155,7 +155,8 @@ fn run(cli: Cli) -> Result<()> {
         None => Config::load(&user_dir("XDG_CONFIG_HOME", ".config")?.join("whittle/config.toml"), false),
     };
     if let Command::Focus { command } = cli.command {
-        return focus::run(command, cli.state.as_deref(), &state, config()?.put_away_after);
+        let config = config()?;
+        return focus::run(command, cli.state.as_deref(), &state, config.put_away_after, config.own_core);
     }
     if let Command::Battery { command } = cli.command {
         return battery::run(command, &cli.root);

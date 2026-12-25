@@ -19,7 +19,7 @@ Each stage has a question that decides whether the next one is worth building.
 | 2 | Benchmarks | Can it detect a known change, such as zram on or off? | Yes for large changes. Small ones need a quiet machine |
 | 3 | Memory and disk tuning, with undo | Does it clearly help a 4 GB machine over its distribution's defaults? | `tune` suggests. A first look says yes, against swap on a disk. Applying and undoing are next |
 | 4 | Block modules for security | Is a wrongly blocked module easy to find and allow? | Built as `harden`, off unless configured. Not lived with yet |
-| 5 | Choose a `sched_ext` scheduler | Does any beat the default on this machine? | In a virtual machine four of five do, but only `scx_flash` with a share beats `focus`. Not tried on a real one |
+| 5 | Choose a `sched_ext` scheduler | Does any beat the default on this machine? | No. `scx_flash` did in a virtual machine, and failed on a real laptop |
 | 6 | Kernel built from the machine's own AutoFDO profile | Does a manual trial gain at least 3% on real work? | |
 
 If stage 3 fails its question, whittle is a hardening tool and should say so.
@@ -288,6 +288,27 @@ As a finished program, which has to notice the job first:
 - Marks and places are inherited, also by what a program cuts loose. The mark is how all of
   them are found again when it ends.
 
+### When the share is enough
+
+Setting cores aside pays while a frame hardly fits in half a core, and costs a few late frames
+otherwise. Late frames beside 16 compressors on 2026-12-25, plugged in, one to three rounds:
+
+| | The kernel alone | The share alone | Everything, always | `whittle focus` now |
+|---|---|---|---|---|
+| Power-saver | not measured | 94% | 5% | 6, 5, 5% |
+| Balanced | 83% | 0, 0% | 2.2% | 0.4% |
+| Performance | 80, 79% | 0, 0.3, 0% | 1.4% | 0.7, 0.4, 0.9, 0.4% |
+
+- So it looks first. The name of the power mode says nothing about a processor that is slow in
+  every mode, so it times an eighth of a frame on a fast core, when others become busy and every
+  ten seconds from then on. Of 30 readings in each mode, those in power-saver were 12.8 to 21.9 ms,
+  in balanced 2.6 to 6.1 and in performance 2.7 to 5.3. The line is at 8.
+- It is nearer to the fast ones on purpose. Taking fast cores for slow costs a percent or two,
+  and the other way round nearly every frame.
+- A program that needs most of each frame would gain from a core to itself on fast cores as well.
+  There is no telling from outside, so `own_core = "always"` is left to the user.
+- What is late now is late in the first three seconds.
+
 ### What watching costs
 
 `tests/focus-cost.sh`, with all that it starts counted, on 2026-12-25 with 400 processes of
@@ -456,9 +477,13 @@ on battery, desktop in use:
 - `focus` as it was would have ruined `scx_lavd`. Now it looks at which one is loaded, sets the
   share alone for `scx_flash`, and nothing for the processor with any other.
   `tests/vm/focus.sh schedulers` loads and unloads two of them beneath it.
-- `scx_flash` with the share never drew a late frame, though a typical one took 11 ms and not 6.
-  That is worth trying on a real machine. Until then whittle does not suggest it: this is one
-  kind of work, and loading a scheduler takes root and changes how everything runs.
+- `scx_flash` with the share never drew a late frame there, but **it failed on a real laptop**
+  the same day. With four fast cores and eight slow ones, 96% of frames came late in power-saver
+  mode, against 5% without it. In performance mode it was 29, 19 and 0%, against 1% or less. In
+  power-saver mode it also left one of the kernel's own tasks waiting for 5.9 seconds, and
+  the kernel threw it out. So whittle does not suggest it.
+- The virtual machine had only fast cores, which is likely why it said otherwise. What it says of
+  the others may be just as wrong for processors that mix two kinds.
 - The job took 6.3 to 6.6 s with the kernel alone, 6.5 to 6.8 with `focus`, 6.5 to 6.7 with
   `scx_flash` and the share, and 6.0 to 7.3 over all.
 

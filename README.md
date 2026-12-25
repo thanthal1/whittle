@@ -16,8 +16,8 @@ What to expect, against the same system without it:
 | Little is going on | | the same | |
 
 It helps when a machine is short of something, so mostly older and cheaper ones. The programs in
-these tests are stand-ins, over two to six rounds each. Background work takes 3 to 7% longer
-meanwhile, and whittle itself about 0.25% of one core.
+these tests are stand-ins, over two to six rounds each. Background work takes about 3% longer
+meanwhile in power-saver mode, and whittle itself 0.3% of one core at most in most readings.
 
 **This is an early version. It records, advises and measures, and changes nothing until you
 ask it to:** with `whittle focus` or `whittle quiet`, which undo themselves, or with
@@ -87,8 +87,9 @@ whittle focus off
 The program you are using goes first:
 
 - It gets a hundred times the usual share of the processor, from the moment you turn to it.
-- While others are busy, nothing else runs on the other half of its core, and it stays on
-  the fast cores. A program that is busy itself may use them all.
+- While others are busy and cores are slow, nothing else runs on the other half of its core,
+  and it stays on the fast cores. A program that is busy itself may use them all. It times a
+  bit of work to see how slow they are: in a power-saving mode, or on a cheap processor.
 - While the disk is busy, others that read or write a lot wait their turn.
 - If you allow it, its memory stays put when memory runs short, and others are swapped out
   instead.
@@ -102,7 +103,7 @@ three or four rounds each):
 | | Late frames: nothing | KDE's booster | `whittle focus` | The job took |
 |---|---|---|---|---|
 | Power-saver mode | 89% | 93% | **7%**, or 1% once it has reacted | 3% longer |
-| Performance mode | 70% | **0%** | 1.6% | 7% longer |
+| Performance mode | 79% | **0%** | 0.4%, or **0%** once it has reacted | no longer |
 
 Beside a lighter compile there is little to gain: 3% came late without it and 2% with it, and
 the compile took 6% longer. How this was arrived at, and how other tools compare, is in
@@ -363,6 +364,8 @@ learn_days = 14              # days to record before a plan counts as ready
 quiet_days = 5               # of those, days at the end with nothing new
 harden = "software"          # let `whittle harden on` block these. Or "all"
 put_away_after = 5           # minutes until focus compresses what you left. 0 for never
+own_core = "auto"            # a core to itself for the program in use: while cores are slow.
+                             # "always" can suit a game that needs most of each frame. Or "never"
 ```
 
 `block` never removes something a kept module depends on. Storage, common

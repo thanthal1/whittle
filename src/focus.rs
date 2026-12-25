@@ -4,9 +4,9 @@
 //!
 //! - It gets a hundred times the usual share of the processor, from the moment you turn to
 //!   it. KDE's foreground booster does the same.
-//! - While others keep the processor busy, nothing else runs on the other half of its core.
-//!   The kernel calls this core scheduling. The other half is free again whenever the
-//!   program rests, so it costs the others next to nothing.
+//! - While others keep the processor busy and cores are slow, nothing else runs on the other
+//!   half of its core. The kernel calls this core scheduling. The other half is free again
+//!   whenever the program rests, so it costs the others next to nothing.
 //! - Meanwhile it stays on the fast cores, unless it could use more than those.
 //!
 //! For the disk, others that read or write a lot wait their turn while it is busy. For the
@@ -31,6 +31,7 @@
 //! part is left.
 
 use crate::cores::{self, place, placement};
+use crate::bench::workload::frame_now;
 use crate::desktop::{self, Desktop, Window};
 use crate::idle;
 use anyhow::{ensure, Context, Result};
@@ -87,13 +88,16 @@ pub enum Focus {
         /// Put memory away after this many seconds, instead of what the config says
         #[arg(long, hide = true)]
         put_away_after: Option<u64>,
+        /// When to give a core to itself, instead of what the config says
+        #[arg(long, hide = true)]
+        own_core: Option<OwnCore>,
     },
     #[command(hide = true)]
     Undo,
 }
 
 /// `put_away_after` is what the config says, in minutes.
-pub fn run(command: Focus, notes: Option<&Path>, history: &Path, put_away_after: u64) -> Result<()> {
+pub fn run(command: Focus, notes: Option<&Path>, history: &Path, put_away_after: u64, own_core: OwnCore) -> Result<()> {
     let own = runtime_dir(history);
     let given = notes;
     let notes = notes.unwrap_or(&own);
@@ -128,10 +132,65 @@ pub fn run(command: Focus, notes: Option<&Path>, history: &Path, put_away_after:
             Ok(())
         }
         Focus::Keep => keep(notes, given),
-        Focus::Watch { slice, put_away_after: seconds } => {
-            watch(&slice, changes()?, history, Duration::from_secs(seconds.unwrap_or(put_away_after * 60)))
+        Focus::Watch { slice, put_away_after: seconds, own_core: when } => {
+            let put_away_after = Duration::from_secs(seconds.unwrap_or(put_away_after * 60));
+            watch(&slice, changes()?, history, put_away_after, when.unwrap_or(own_core))
         }
         Focus::Undo => changes()?.undo(),
+    }
+}
+
+/// When the program in use gets a core to itself, and stays on the fast ones.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum OwnCore {
+    /// While cores are too slow for the share alone to be enough.
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+/// Whether cores are too slow to share one, going by how long a frame would take on a fast one
+/// beside what runs now. That is timed with a small part of one, so it says less than a whole
+/// frame takes, but tells machines apart: 3 to 6 ms where the share alone left nothing late, and
+/// 13 to 22 where nearly everything was. Taking a slow one for fast is the worse mistake.
+#[derive(Debug, Clone, Copy)]
+struct Speed {
+    when: OwnCore,
+    slow: Option<bool>,
+}
+
+const TOO_SLOW: f64 = 8e-3;
+
+impl Speed {
+    fn look(&mut self, cores: &Cores) {
+        let slow = match self.when {
+            OwnCore::Always => true,
+            OwnCore::Never => false,
+            OwnCore::Auto => {
+                // The slow cores say nothing about the fast ones.
+                let before = placement(0).filter(|_| cores.differ && place(0, &cores.fast).is_ok());
+                let frame = frame_now();
+                before.map(|before| place(0, &before));
+                let slow = self.judge(frame);
+                if self.slow != Some(slow) {
+                    println!("Cores are {} now ({:.0} ms), so {}",
+                        if slow { "slow" } else { "fast" }, frame * 1e3,
+                        if slow { "nothing shares a core with it" } else { "the share is enough" });
+                }
+                slow
+            }
+        };
+        self.slow = Some(slow);
+    }
+
+    /// It has to be clearly otherwise to change, or it could go back and forth.
+    fn judge(&self, frame: f64) -> bool {
+        match self.slow {
+            Some(true) => frame > TOO_SLOW * 0.85,
+            _ => frame > TOO_SLOW,
+        }
     }
 }
 
@@ -140,7 +199,7 @@ pub fn run(command: Focus, notes: Option<&Path>, history: &Path, put_away_after:
 enum Scheduler {
     #[default]
     Kernel,
-    /// scx_flash. With the share alone nothing was late. A core to itself made it worse.
+    /// scx_flash. The share helped in a virtual machine, and a core to itself made it worse.
     TakesShares(String),
     /// With scx_lavd both made far more frames late. With bpfland, cosmos and rusty the share
     /// did nothing. Others were not tried.
@@ -349,6 +408,9 @@ struct Changes {
     protect: u64,
     #[serde(skip)]
     scheduler: Scheduler,
+    /// The share is enough, so the program in use may share its core.
+    #[serde(skip)]
+    shares_core: bool,
     /// Those that were marked and placed already. What they start is so from the beginning.
     #[serde(skip)]
     marked_already: BTreeSet<u32>,
@@ -791,7 +853,7 @@ fn set(unit: &str, property: &str, value: &str) -> Result<()> {
     systemctl(&["set-property", "--runtime", "--", unit, &format!("{property}={value}")]).map(drop)
 }
 
-fn watch(slice: &str, mut changes: Changes, history: &Path, put_away_after: Duration) -> Result<()> {
+fn watch(slice: &str, mut changes: Changes, history: &Path, put_away_after: Duration, own_core: OwnCore) -> Result<()> {
     let desktop = Desktop::find()?;
     println!("Asking {} which window is in use", desktop.name);
     // Where the programs are that can be given a share. None can without systemd.
@@ -831,6 +893,7 @@ fn watch(slice: &str, mut changes: Changes, history: &Path, put_away_after: Dura
     let mut sound = Sound::new(root.clone());
     let mut all = Processes::default();
     let mut looks = 0u32;
+    let mut speed = Speed { when: own_core, slow: None };
     let (mut others, mut itself, mut disk) = (Busy::default(), Busy::default(), Busy::default());
     let (mut uses, mut worked) = (Disk::default(), disk_work());
     let mut apart = true; // Until the kernel says it cannot.
@@ -910,11 +973,7 @@ fn watch(slice: &str, mut changes: Changes, history: &Path, put_away_after: Dura
         others.step(used - mine);
         itself.step(mine);
         if others.now != was.0 {
-            println!("{}", match (others.now, &changes.scheduler) {
-                (true, Scheduler::Kernel) => "Others are busy: nothing shares a core with it",
-                (true, _) => "Others are busy",
-                (false, _) => "Others are calm",
-            });
+            println!("Others are {}", if others.now { "busy" } else { "calm" });
         }
         if !front.pids.is_empty() && (others.now || itself.now || disk.now) {
             // It may have started programs since, and others may have begun to play.
@@ -928,6 +987,11 @@ fn watch(slice: &str, mut changes: Changes, history: &Path, put_away_after: Dura
             changes.favour(&front.units.union(&sound.programs()).cloned().collect())?;
         }
         if others.now {
+            // It can change at any time, with the power mode or with heat.
+            if (!was.0 || looks.is_multiple_of(10)) && changes.scheduler == Scheduler::Kernel {
+                speed.look(&cores);
+                changes.shares_core = speed.slow == Some(false);
+            }
             separate(&mut changes, &front, &cores, !itself.now, &mut apart)?;
         } else if was.0 {
             changes.mix_again(&cores.all)?;
@@ -970,7 +1034,7 @@ fn latest(news: &std::sync::mpsc::Receiver<Result<Window>>, wait: Duration) -> R
 /// Keeps others off the cores the program in use runs on. `few` says that it needs no more
 /// than the fast ones.
 fn separate(changes: &mut Changes, front: &Front, cores: &Cores, few: bool, apart: &mut bool) -> Result<()> {
-    if front.units.is_empty() || front.crowded || changes.scheduler != Scheduler::Kernel {
+    if front.units.is_empty() || front.crowded || changes.shares_core || changes.scheduler != Scheduler::Kernel {
         return changes.mix_again(&cores.all);
     }
     if *apart {
@@ -1427,6 +1491,14 @@ mod tests {
         let all = Processes { parents: [(1, 0), (5, 1), (6, 5), (7, 6), (8, 1)].into(), ..Default::default() };
         assert_eq!(family(&all, &[5]), BTreeSet::from([5, 6, 7]));
         assert_eq!(family(&all, &[99]), BTreeSet::from([99]));
+    }
+
+    #[test]
+    fn cores_are_slow_when_a_frame_hardly_fits() {
+        let speed = |slow| Speed { when: OwnCore::Auto, slow };
+        assert!(!speed(None).judge(6e-3) && speed(None).judge(13e-3));
+        assert!(!speed(Some(false)).judge(7e-3) && speed(Some(true)).judge(7e-3), "not back and forth");
+        assert!(!speed(Some(true)).judge(6e-3));
     }
 
     #[test]

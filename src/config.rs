@@ -27,6 +27,8 @@ pub struct Config {
     /// Minutes until `whittle focus` puts away the memory of a program you left, while
     /// memory is short. 0 for never.
     pub put_away_after: u64,
+    /// When `whittle focus` gives the program in use a core to itself.
+    pub own_core: crate::focus::OwnCore,
     /// Days of use to record before a plan counts as ready.
     pub learn_days: usize,
     /// Of those, how many must pass at the end with no new module.
@@ -35,7 +37,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Config { keep: vec![], block: vec![], harden: None, put_away_after: 5, learn_days: 14, quiet_days: 5 }
+        Config { keep: vec![], block: vec![], harden: None, put_away_after: 5, own_core: Default::default(), learn_days: 14, quiet_days: 5 }
     }
 }
 

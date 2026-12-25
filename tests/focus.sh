@@ -50,7 +50,7 @@ pid() { sc show --property=MainPID --value "$1"; }
 watch() {
     systemd-run --user --quiet --collect --unit=wt-watch --setenv=NIRI_SOCKET="$lab/niri.sock" \
         --property=ExecStopPost="$whittle --state $lab focus undo" \
-        -- "$whittle" --state "$lab" focus watch --slice "$slice"
+        -- "$whittle" --state "$lab" focus watch --slice "$slice" --own-core "${1:-always}"
 }
 
 threads_of() { cat "/sys/fs/cgroup$(sc show --property=ControlGroup --value "$1")/cgroup.threads"; }
@@ -155,6 +155,16 @@ mark_check "the mark is gone" within 2 unmarked wt-calm.service
 check "it may use every core" within 2 free wt-calm.service
 check "nobody waits for the disk" within 2 in_line wt-reader.service "$usual"
 sc stop wt-reader wt-polite
+check "nothing is left behind" within 5 forgotten
+
+echo "=== cores fast enough to share"
+use "$(pid wt-window)"
+watch never
+check "the program in use goes first" within 3 is wt-window.service 10000
+sleep 2.5
+mark_check "but shares its core" unmarked wt-window.service
+check "and may use every core" free wt-window.service
+sc stop wt-watch
 check "nothing is left behind" within 5 forgotten
 
 echo "=== a shell in the terminal in use"

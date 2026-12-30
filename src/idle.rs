@@ -65,8 +65,12 @@ pub fn start(root: PathBuf, after: Duration) -> Left {
     let theirs = left.clone();
     std::thread::spawn(move || {
         // Only with processor time that nobody else wants.
-        // SAFETY: changes this thread alone, and reads one struct.
-        unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &libc::sched_param { sched_priority: 0 }) };
+        // SAFETY: all zeros is a valid one (musl's has more in it than a priority), and
+        // the call changes this thread alone.
+        unsafe {
+            let param: libc::sched_param = std::mem::zeroed();
+            libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
+        }
         let mut idle = Idle { root, after, left: theirs, taken: HashMap::new(), alone: HashSet::new() };
         loop {
             std::thread::sleep(EVERY.min(idle.after.max(Duration::from_secs(1))));
